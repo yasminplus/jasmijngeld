@@ -23,4 +23,5 @@ urlpatterns = [
     path('api/sources/', include('sources.urls', namespace="sources")),
     path('api/expenses/', include('expenses.urls', namespace="expenses")),
     path('api/settings/', include('settings.urls', namespace="settings")),
+    path('api/split/', include('split.urls', namespace="split")),
 ]
