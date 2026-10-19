@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     'expenses',
     'sources',
     'settings',
+    'split',
     'corsheaders'
 ]
 
