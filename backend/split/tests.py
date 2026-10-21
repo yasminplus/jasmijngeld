@@ -1,8 +1,9 @@
+from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 from rest_framework.exceptions import APIException
 from rest_framework.test import APITestCase
@@ -10,6 +11,7 @@ from rest_framework.test import APITestCase
 from users.tests import ForceVerifyEmailAPIClient
 
 from .models import ExpenseGroup, GroupMember
+from .services import split_equal
 
 
 def make_user(email, first_name="Test"):
@@ -178,3 +180,67 @@ class GroupUnverifiedEmailTest(APITestCase):
     def test_retrieve_rejected(self):
         response = self.client.get(reverse('split:group-retrieve', kwargs={'id': self.group.id}))
         self.assertEqual(response.status_code, 403)
+
+
+class SplitEqualTest(SimpleTestCase):
+    def test_even_split(self):
+        self.assertEqual(split_equal(Decimal('100.00'), 4), [Decimal('25.00')] * 4)
+
+    def test_single_person_gets_everything(self):
+        self.assertEqual(split_equal(Decimal('3.00'), 1), [Decimal('3.00')])
+
+    def test_remainder_of_one_cent_goes_to_first_person(self):
+        self.assertEqual(
+            split_equal(Decimal('100.00'), 3),
+            [Decimal('33.34'), Decimal('33.33'), Decimal('33.33')])
+
+    def test_remainder_of_two_cents_goes_to_first_two_people(self):
+        self.assertEqual(
+            split_equal(Decimal('10.01'), 3),
+            [Decimal('3.34'), Decimal('3.34'), Decimal('3.33')])
+
+    def test_amount_smaller_than_one_cent_per_person_gives_zero_shares(self):
+        self.assertEqual(split_equal(Decimal('0.01'), 2), [Decimal('0.01'), Decimal('0')])
+
+    def test_integer_amount_without_decimals(self):
+        self.assertEqual(sum(split_equal(Decimal('10'), 3)), Decimal('10'))
+
+    def test_trailing_zeros_beyond_two_places_accepted(self):
+        self.assertEqual(
+            split_equal(Decimal('10.000'), 3),
+            [Decimal('3.34'), Decimal('3.33'), Decimal('3.33')])
+
+    def test_large_idr_amount(self):
+        shares = split_equal(Decimal('1000000000000.00'), 7)
+        self.assertEqual(sum(shares), Decimal('1000000000000.00'))
+
+    def test_shares_always_sum_to_amount(self):
+        amounts = ['0.01', '0.02', '0.99', '1.00', '9.99', '10.01', '100.00', '123456.78']
+        for amount in amounts:
+            for n in range(1, 13):
+                with self.subTest(amount=amount, n=n):
+                    shares = split_equal(Decimal(amount), n)
+                    self.assertEqual(len(shares), n)
+                    self.assertEqual(sum(shares), Decimal(amount))
+                    self.assertGreaterEqual(min(shares), 0)
+                    # nobody pays more than one cent above anybody else
+                    self.assertLessEqual(max(shares) - min(shares), Decimal('0.01'))
+
+    def test_more_than_two_decimal_places_rejected(self):
+        with self.assertRaisesMessage(ValueError, "two decimal places"):
+            split_equal(Decimal('10.005'), 3)
+
+    def test_zero_and_negative_amount_rejected(self):
+        for amount in ['0', '-10.00']:
+            with self.subTest(amount=amount), self.assertRaisesMessage(ValueError, "positive"):
+                split_equal(Decimal(amount), 3)
+
+    def test_nan_and_infinity_rejected(self):
+        for amount in ['NaN', 'Infinity', '-Infinity']:
+            with self.subTest(amount=amount), self.assertRaisesMessage(ValueError, "positive"):
+                split_equal(Decimal(amount), 3)
+
+    def test_fewer_than_one_person_rejected(self):
+        for n in [0, -1]:
+            with self.subTest(n=n), self.assertRaisesMessage(ValueError, "at least 1"):
+                split_equal(Decimal('10.00'), n)

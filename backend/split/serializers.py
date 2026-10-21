@@ -1,6 +1,9 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
-from .models import ExpenseGroup, GroupMember
+from expenses.models import ExpenseCategory
+from .models import ExpenseGroup, GroupExpense, GroupMember
 
 
 class GroupMemberSerializer(serializers.ModelSerializer):
@@ -25,3 +28,37 @@ class ExpenseGroupSerializer(serializers.ModelSerializer):
         model = ExpenseGroup
         fields = ['id', 'name', 'currency', 'created_by', 'created_at', 'archived_at', 'members']
         read_only_fields = ['created_by', 'created_at', 'archived_at']
+
+
+class GroupMemberField(serializers.PrimaryKeyRelatedField):
+    """Accepts only active members of the group in the serializer context."""
+    default_error_messages = {'does_not_exist': 'Not an active member of this group.'}
+
+    def get_queryset(self):
+        return GroupMember.objects.filter(
+            group=self.context['group'], status=GroupMember.Status.ACTIVE)
+
+
+class GroupExpenseSerializer(serializers.ModelSerializer):
+    payer = GroupMemberField()
+    participants = GroupMemberField(many=True, allow_empty=False, write_only=True)
+    # by name, like ExpenseSerializer; ExpenseCategory.name isn't unique yet (planned for develop)
+    category = serializers.SlugRelatedField(
+        queryset=ExpenseCategory.objects.all(), slug_field='name',
+        required=False, allow_null=True)
+
+    class Meta:
+        model = GroupExpense
+        fields = ['id', 'group', 'amount', 'currency', 'date', 'description', 'category', 'payer', 'participants', 'logged_by',  'created_at', 'updated_at']
+        read_only_fields = ['group', 'logged_by', 'created_at', 'updated_at']
+        extra_kwargs = {
+            # optional: GroupExpense.save() falls back to the group's currency
+            'currency': {'required': False},
+            'amount': {'min_value': Decimal('0.01')},
+        }
+
+    def validate_participants(self, members):
+        if len({m.id for m in members}) != len(members):
+            raise serializers.ValidationError("Duplicate members.")
+        return members
+

@@ -1,11 +1,12 @@
 from django.db import transaction
 from rest_framework import filters
-from rest_framework.generics import GenericAPIView, ListCreateAPIView, RetrieveAPIView
+from rest_framework.generics import GenericAPIView, ListCreateAPIView, RetrieveAPIView, get_object_or_404
 from rest_framework.permissions import IsAuthenticated
 
 from users.permissions import IsEmailVerified
-from .models import ExpenseGroup, GroupMember
-from .serializers import ExpenseGroupSerializer
+from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember
+from .serializers import ExpenseGroupSerializer, GroupExpenseSerializer
+from .services import split_equal
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -32,4 +33,64 @@ class ExpenseGroupListCreateView(ExpenseGroupView, ListCreateAPIView):
 
 
 class ExpenseGroupRetrieveView(ExpenseGroupView, RetrieveAPIView):
+    pass
+
+
+class GroupExpenseView(GenericAPIView):
+    permission_classes = (IsAuthenticated, IsEmailVerified)
+    serializer_class = GroupExpenseSerializer
+    lookup_field = "id"
+
+    def get_group(self):
+        """
+        helper method for views that need to access the group.
+        returns the group from the group_id URL kwarg,
+        and raises a 404 if the user isn't an active member
+        """
+        # same visibility rule as ExpenseGroupView: active member, else 404
+        return get_object_or_404(
+            ExpenseGroup.objects.filter(
+                members__user=self.request.user,
+                members__status=GroupMember.Status.ACTIVE),
+            id=self.kwargs['group_id'])
+
+    def get_serializer_context(self):
+        # the serializer needs the group to validate payer/participants belong to it
+        context = super().get_serializer_context()
+        context['group'] = self.get_group()
+        return context
+
+    def get_queryset(self):
+        return GroupExpense.objects.filter\
+            (group=self.get_group(),
+             deleted_at__isnull=True)
+
+
+class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
+    filter_backends = [filters.OrderingFilter]
+    ordering = ['-date', '-created_at']
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        """
+        atomic because the expense and its shares must be created together.
+        If creating the shares fails, the expense is rolled back too,
+        so we never keep an expense without shares.
+        """
+        group = self.get_group()
+        # at this point, the expense is already validated because 
+        # create() calls is_valid() before perform_create.
+        # we pop because participants isn't a GroupExpense field,
+        # thus save() would complain (i.e. raise a TypeError)
+        participants = serializer.validated_data.pop('participants')
+        expense = serializer.save(group=group, logged_by=self.request.user)
+        # sorted so who gets the leftover cents doesn't depend on request order
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+
+
+class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveAPIView):
     pass
