@@ -378,6 +378,28 @@ class GroupExpenseCreateTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertIn('description', response.data)
 
+    def test_create_response_shape(self):
+        response = self.post()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(set(response.data.keys()), {
+            'id', 'group', 'amount', 'currency', 'date', 'description',
+            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+        self.assertEqual(response.data['group'], self.group.id)
+        self.assertEqual(response.data['amount'], '90.00')
+        self.assertEqual(response.data['currency'], 'EUR')
+        self.assertEqual(response.data['date'], '2026-10-20')
+        self.assertEqual(response.data['description'], 'Dinner')
+        self.assertIsNone(response.data['category'])
+        self.assertEqual(response.data['payer'], self.m_user.id)
+        self.assertEqual(response.data['logged_by'], self.user.id)
+
+    def test_amount_at_max_digits_accepted(self):
+        response = self.post(amount="999999999999.99")
+        self.assertEqual(response.status_code, 201)
+        expense = GroupExpense.objects.get()
+        self.assertEqual(expense.amount, Decimal('999999999999.99'))
+        self.assertEqual(sum(s.share for s in expense.shares.all()), Decimal('999999999999.99'))
+
 
 class GroupExpenseValidationTest(GroupExpenseViewTestBase):
     def assert_rejected(self, field, **overrides):
@@ -433,6 +455,22 @@ class GroupExpenseValidationTest(GroupExpenseViewTestBase):
         self.assertIn('participants', response.data)
         self.assert_nothing_created()
 
+    def test_amount_with_three_decimals_rejected(self):
+        # split_equal would raise ValueError; the serializer should reject it first with a 400
+        self.assert_rejected('amount', amount="10.005")
+
+    def test_amount_over_max_digits_rejected(self):
+        # max_digits=14, decimal_places=2, so at most 12 integer digits
+        self.assert_rejected('amount', amount="1000000000000.00")
+
+    def test_description_over_100_chars_rejected(self):
+        # TextField max_length is only enforced by the serializer, not the database
+        self.assert_rejected('description', description="x" * 101)
+
+    def test_blank_description_rejected(self):
+        # blank string is a different path from the missing key tested above
+        self.assert_rejected('description', description="")
+
 
 class GroupExpenseAccessTest(GroupExpenseViewTestBase):
     def test_non_member_gets_404_on_create_and_list(self):
@@ -464,6 +502,32 @@ class GroupExpenseAccessTest(GroupExpenseViewTestBase):
         client.force_authenticate(user=self.friend)
         self.assertEqual(client.get(self.url).status_code, 403)
         self.assertEqual(client.post(self.url, self.payload(), format='json').status_code, 403)
+        self.assert_nothing_created()
+
+    def test_member_of_both_groups_only_sees_this_groups_expenses(self):
+        both = make_user("rika@gmail.com", "Rika")
+        GroupMember.objects.create(group=self.group, user=both)
+        GroupMember.objects.create(group=self.other_group, user=both)
+        GroupExpense.objects.create(
+            group=self.group, payer=self.m_user, logged_by=self.user,
+            amount=Decimal('10.00'), date=date(2026, 10, 20), description="Trip")
+        GroupExpense.objects.create(
+            group=self.other_group, payer=self.m_other, logged_by=self.outsider,
+            amount=Decimal('10.00'), date=date(2026, 10, 20), description="Flat")
+        self.client.force_authenticate(user=both)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([e['description'] for e in response.data['results']], ["Trip"])
+
+    def test_member_of_both_groups_cannot_use_other_group_payer(self):
+        # the payer is a valid member of the user's other group, but not of this group
+        both = make_user("rika@gmail.com", "Rika")
+        GroupMember.objects.create(group=self.group, user=both)
+        GroupMember.objects.create(group=self.other_group, user=both)
+        self.client.force_authenticate(user=both)
+        response = self.post(payer=self.m_other.id)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('payer', response.data)
         self.assert_nothing_created()
 
 
@@ -510,3 +574,24 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
         self.client.force_authenticate(user=self.friend)
         response = self.client.get(self.url)
         self.assertEqual(len(response.data['results']), 1)
+
+    def test_list_item_shape(self):
+        self.make_expense(self.group, self.m_user, "Dinner")
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        item = response.data['results'][0]
+        self.assertEqual(set(item.keys()), {
+            'id', 'group', 'amount', 'currency', 'date', 'description',
+            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+
+    def test_pagination_second_page(self):
+        for i in range(51):
+            self.make_expense(self.group, self.m_user, f"E{i}")
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['count'], 51)
+        self.assertEqual(len(response.data['results']), 50)
+        self.assertIsNotNone(response.data['next'])
+        page2 = self.client.get(response.data['next'])
+        self.assertEqual(page2.status_code, 200)
+        self.assertEqual(len(page2.data['results']), 1)
