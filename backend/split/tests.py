@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -5,12 +6,14 @@ from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.exceptions import APIException
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from users.tests import ForceVerifyEmailAPIClient
 
-from .models import ExpenseGroup, GroupMember
+from expenses.models import ExpenseCategory
+from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember
 from .services import split_equal
 
 
@@ -244,3 +247,266 @@ class SplitEqualTest(SimpleTestCase):
         for n in [0, -1]:
             with self.subTest(n=n), self.assertRaisesMessage(ValueError, "at least 1"):
                 split_equal(Decimal('10.00'), n)
+
+
+class GroupExpenseViewTestBase(APITestCase):
+    client_class = ForceVerifyEmailAPIClient
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = make_user("dewi@gmail.com", "Dewi")
+        cls.friend = make_user("putra@gmail.com", "Putra")
+        cls.outsider = make_user("sari@gmail.com", "Sari")
+
+        cls.group = ExpenseGroup.objects.create(name="Trip", currency="EUR", created_by=cls.user)
+        cls.m_user = GroupMember.objects.create(group=cls.group, user=cls.user)
+        cls.m_friend = GroupMember.objects.create(group=cls.group, user=cls.friend)
+        cls.m_ghost = GroupMember.objects.create(group=cls.group, display_name="Mom")
+
+        cls.other_group = ExpenseGroup.objects.create(name="Flat", currency="IDR", created_by=cls.outsider)
+        cls.m_other = GroupMember.objects.create(group=cls.other_group, user=cls.outsider)
+
+        cls.url = reverse('split:expense-listcreate', kwargs={'group_id': cls.group.id})
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.user)
+
+    def payload(self, **overrides):
+        data = {
+            "amount": "90.00",
+            "date": "2026-10-20",
+            "description": "Dinner",
+            "payer": self.m_user.id,
+            "participants": [self.m_user.id, self.m_friend.id, self.m_ghost.id],
+        }
+        data.update(overrides)
+        return data
+
+    def post(self, url=None, **overrides):
+        return self.client.post(url or self.url, self.payload(**overrides), format='json')
+
+    def assert_nothing_created(self):
+        self.assertEqual(GroupExpense.objects.count(), 0)
+        self.assertEqual(GroupExpenseShare.objects.count(), 0)
+
+
+class GroupExpenseCreateTest(GroupExpenseViewTestBase):
+    def test_create_expense_with_equal_shares(self):
+        response = self.post()
+        self.assertEqual(response.status_code, 201)
+        expense = GroupExpense.objects.get()
+        self.assertEqual(expense.group, self.group)
+        self.assertEqual(expense.payer, self.m_user)
+        self.assertEqual(expense.logged_by, self.user)
+        self.assertEqual(expense.amount, Decimal('90.00'))
+        shares = {s.member_id: s.share for s in expense.shares.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('30.00'),
+            self.m_friend.id: Decimal('30.00'),
+            self.m_ghost.id: Decimal('30.00')})
+
+    def test_uneven_split_shares_sum_to_amount(self):
+        self.post(amount="100.00")
+        shares = GroupExpenseShare.objects.all()
+        self.assertEqual(sum(s.share for s in shares), Decimal('100.00'))
+        self.assertEqual(sorted(s.share for s in shares), [Decimal('33.33'), Decimal('33.33'), Decimal('33.34')])
+
+    def test_extra_cent_goes_to_lowest_member_id_regardless_of_request_order(self):
+        ids = [self.m_ghost.id, self.m_friend.id, self.m_user.id]
+        self.post(amount="100.00", participants=ids)
+        lowest = min(ids)
+        self.assertEqual(GroupExpenseShare.objects.get(member_id=lowest).share, Decimal('33.34'))
+
+    def test_only_selected_participants_get_shares(self):
+        self.post(amount="50.00", participants=[self.m_user.id, self.m_friend.id])
+        self.assertEqual(GroupExpenseShare.objects.count(), 2)
+        self.assertFalse(GroupExpenseShare.objects.filter(member=self.m_ghost).exists())
+
+    def test_payer_does_not_have_to_be_a_participant(self):
+        response = self.post(payer=self.m_user.id, participants=[self.m_friend.id])
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(GroupExpenseShare.objects.get().member, self.m_friend)
+
+    def test_ghost_can_be_payer(self):
+        response = self.post(payer=self.m_ghost.id)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(GroupExpense.objects.get().payer, self.m_ghost)
+
+    def test_response_hides_participants_and_group_in_body_is_ignored(self):
+        response = self.post(group=self.other_group.id)
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn('participants', response.data)
+        self.assertEqual(GroupExpense.objects.get().group, self.group)
+
+    def test_logged_by_in_body_is_ignored(self):
+        self.post(logged_by=self.friend.id)
+        self.assertEqual(GroupExpense.objects.get().logged_by, self.user)
+
+    def test_currency_defaults_to_group_currency(self):
+        response = self.post()
+        self.assertEqual(response.data['currency'], "EUR")
+        self.assertEqual(GroupExpense.objects.get().currency, "EUR")
+
+    def test_currency_can_override_group_currency(self):
+        self.post(currency="USD")
+        self.assertEqual(GroupExpense.objects.get().currency, "USD")
+
+    def test_invalid_currency_rejected(self):
+        self.assertEqual(self.post(currency="XXX").status_code, 400)
+        self.assert_nothing_created()
+
+    def test_category_by_name(self):
+        ExpenseCategory.objects.create(name="Food")
+        response = self.post(category="Food")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['category'], "Food")
+        self.assertEqual(GroupExpense.objects.get().category.name, "Food")
+
+    def test_category_is_optional(self):
+        self.assertEqual(self.post().status_code, 201)
+        self.assertIsNone(GroupExpense.objects.get().category)
+        self.assertEqual(self.post(category=None).status_code, 201)
+
+    def test_unknown_category_rejected(self):
+        self.assertEqual(self.post(category="Nope").status_code, 400)
+        self.assert_nothing_created()
+
+    def test_description_is_required(self):
+        data = self.payload()
+        del data['description']
+        response = self.client.post(self.url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('description', response.data)
+
+
+class GroupExpenseValidationTest(GroupExpenseViewTestBase):
+    def assert_rejected(self, field, **overrides):
+        response = self.post(**overrides)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(field, response.data)
+        self.assert_nothing_created()
+
+    def test_zero_amount_rejected(self):
+        self.assert_rejected('amount', amount="0")
+
+    def test_negative_amount_rejected(self):
+        self.assert_rejected('amount', amount="-10.00")
+
+    def test_amount_below_one_cent_rejected(self):
+        self.assert_rejected('amount', amount="0.001")
+
+    def test_missing_amount_rejected(self):
+        data = self.payload()
+        del data['amount']
+        self.assertEqual(self.client.post(self.url, data, format='json').status_code, 400)
+
+    def test_payer_from_another_group_rejected(self):
+        self.assert_rejected('payer', payer=self.m_other.id)
+
+    def test_payer_who_left_rejected(self):
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        self.assert_rejected('payer', payer=self.m_friend.id)
+
+    def test_nonexistent_payer_rejected(self):
+        self.assert_rejected('payer', payer=999999)
+
+    def test_participant_from_another_group_rejected(self):
+        self.assert_rejected('participants', participants=[self.m_user.id, self.m_other.id])
+
+    def test_participant_who_left_rejected(self):
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        self.assert_rejected('participants', participants=[self.m_user.id, self.m_friend.id])
+
+    def test_duplicate_participants_rejected(self):
+        self.assert_rejected('participants', participants=[self.m_user.id, self.m_user.id])
+
+    def test_empty_participants_rejected(self):
+        self.assert_rejected('participants', participants=[])
+
+    def test_missing_participants_rejected(self):
+        data = self.payload()
+        del data['participants']
+        response = self.client.post(self.url, data, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('participants', response.data)
+        self.assert_nothing_created()
+
+
+class GroupExpenseAccessTest(GroupExpenseViewTestBase):
+    def test_non_member_gets_404_on_create_and_list(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.post().status_code, 404)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assert_nothing_created()
+
+    def test_member_who_left_gets_404(self):
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.post().status_code, 404)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_nonexistent_group_gets_404(self):
+        url = reverse('split:expense-listcreate', kwargs={'group_id': 999999})
+        self.assertEqual(self.post(url=url).status_code, 404)
+
+    def test_unauthenticated_rejected(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.post().status_code, 401)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+
+    def test_unverified_email_rejected(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.friend.is_verified = False
+        self.friend.save()
+        client.force_authenticate(user=self.friend)
+        self.assertEqual(client.get(self.url).status_code, 403)
+        self.assertEqual(client.post(self.url, self.payload(), format='json').status_code, 403)
+        self.assert_nothing_created()
+
+
+class GroupExpenseTransactionTest(GroupExpenseViewTestBase):
+    def test_expense_rolled_back_when_share_creation_fails(self):
+        # assertLogs replaces django.request's AdminEmailHandler, whose traceback rendering
+        # crashes on this Django/Python combo for any 5xx response
+        with patch('split.views.GroupExpenseShare.objects.bulk_create', side_effect=APIException("boom")), \
+                self.assertLogs('django.request', level='ERROR'):
+            response = self.post()
+        self.assertEqual(response.status_code, 500)
+        self.assert_nothing_created()
+
+
+class GroupExpenseListTest(GroupExpenseViewTestBase):
+    def make_expense(self, group, payer, description, **kwargs):
+        return GroupExpense.objects.create(
+            group=group, payer=payer, logged_by=self.user, amount=Decimal('10.00'),
+            date=date(2026, 10, 20), description=description, **kwargs)
+
+    def test_lists_only_this_groups_expenses(self):
+        self.make_expense(self.group, self.m_user, "Mine")
+        self.make_expense(self.other_group, self.m_other, "Theirs")
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([e['description'] for e in response.data['results']], ["Mine"])
+
+    def test_excludes_soft_deleted_expenses(self):
+        self.make_expense(self.group, self.m_user, "Kept")
+        self.make_expense(self.group, self.m_user, "Gone", deleted_at=timezone.now())
+        response = self.client.get(self.url)
+        self.assertEqual([e['description'] for e in response.data['results']], ["Kept"])
+
+    def test_newest_date_first(self):
+        old = self.make_expense(self.group, self.m_user, "Old")
+        old.date = date(2026, 1, 1)
+        old.save()
+        self.make_expense(self.group, self.m_user, "New")
+        response = self.client.get(self.url)
+        self.assertEqual([e['description'] for e in response.data['results']], ["New", "Old"])
+
+    def test_every_member_sees_the_expense(self):
+        self.make_expense(self.group, self.m_user, "Shared")
+        self.client.force_authenticate(user=self.friend)
+        response = self.client.get(self.url)
+        self.assertEqual(len(response.data['results']), 1)
