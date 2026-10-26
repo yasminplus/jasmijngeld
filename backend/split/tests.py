@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from users.tests import ForceVerifyEmailAPIClient
 
 from expenses.models import ExpenseCategory
 from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember
-from .services import split_equal
+from .services import group_balances, split_equal
 
 
 def make_user(email, first_name="Test"):
@@ -595,3 +596,190 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
         page2 = self.client.get(response.data['next'])
         self.assertEqual(page2.status_code, 200)
         self.assertEqual(len(page2.data['results']), 1)
+
+
+class GroupBalancesTest(TestCase):
+    """plan step 4: group_balances() per member, per currency"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = make_user("dewi@gmail.com", "Dewi")
+        cls.group = ExpenseGroup.objects.create(name="Trip", currency="EUR", created_by=cls.user)
+        cls.m_user = GroupMember.objects.create(group=cls.group, user=cls.user)
+        cls.m_friend = GroupMember.objects.create(
+            group=cls.group, user=make_user("putra@gmail.com", "Putra"))
+        cls.m_ghost = GroupMember.objects.create(group=cls.group, display_name="Mom")
+
+    # helper methods for creating expenses and checking balances
+
+    def add_expense(self, payer, participants, amount, currency=None):
+        """create an expense with equal shares, the same way the create view does"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=payer, logged_by=self.user,
+            amount=Decimal(amount), currency=currency or self.group.currency,
+            date=date(2026, 10, 20), description="Test expense")
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+        return expense
+
+    def balances(self):
+        return group_balances(self.group)
+
+    def assert_sums_to_zero_per_currency(self, balances):
+        """the docstring invariant: per currency, member balances sum to 0"""
+        per_currency = defaultdict(Decimal)
+        for inner in balances.values():
+            for currency, amount in inner.items():
+                per_currency[currency] += amount
+        self.assertEqual(per_currency, {currency: Decimal('0') for currency in per_currency})
+
+    # the actual tests from here onwards
+
+    def test_equal_split(self):
+        """90.00 EUR paid by m_user and split three ways: payer +60, the others -30 each"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.assertEqual(self.balances(), {
+            self.m_user.id: {'EUR': Decimal('60.00')},
+            self.m_friend.id: {'EUR': Decimal('-30.00')},
+            self.m_ghost.id: {'EUR': Decimal('-30.00')},
+        })
+
+    def test_uneven_remainder_keeps_invariant(self):
+        """100.00 among 3 leaves a one-cent remainder; per currency the balances still sum to 0"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '100.00')
+        # expected values come from the actual shares, so this doesn't depend
+        # on which member the extra cent landed on
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        balances = self.balances()
+        self.assertEqual(balances, {
+            self.m_user.id: {'EUR': Decimal('100.00') - shares[self.m_user.id]},
+            self.m_friend.id: {'EUR': -shares[self.m_friend.id]},
+            self.m_ghost.id: {'EUR': -shares[self.m_ghost.id]},
+        })
+        self.assert_sums_to_zero_per_currency(balances)
+
+    def test_two_currencies_never_mix(self):
+        """an EUR expense and an IDR expense: two inner-dict keys, never combined"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.add_expense(self.m_friend, [self.m_user, self.m_friend, self.m_ghost],
+                         '150000.00', currency='IDR')
+        balances = self.balances()
+        self.assertEqual(balances, {
+            self.m_user.id: {'EUR': Decimal('60.00'), 'IDR': Decimal('-50000.00')},
+            self.m_friend.id: {'EUR': Decimal('-30.00'), 'IDR': Decimal('100000.00')},
+            self.m_ghost.id: {'EUR': Decimal('-30.00'), 'IDR': Decimal('-50000.00')},
+        })
+        self.assert_sums_to_zero_per_currency(balances)
+
+    def test_member_with_no_expenses(self):
+        """a member who never paid nor owed is still a key, with an empty inner dict"""
+        m_newbie = GroupMember.objects.create(group=self.group, user=make_user("rika@gmail.com", "Rika"))
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        balances = self.balances()
+        self.assertIn(m_newbie.id, balances)
+        self.assertEqual(balances[m_newbie.id], {})
+
+    def test_payer_who_is_not_a_participant(self):
+        """payer owes nothing but paid everything: their balance is the full amount"""
+        self.add_expense(self.m_user, [self.m_friend, self.m_ghost], '50.00')
+        self.assertEqual(self.balances(), {
+            self.m_user.id: {'EUR': Decimal('50.00')},
+            self.m_friend.id: {'EUR': Decimal('-25.00')},
+            self.m_ghost.id: {'EUR': Decimal('-25.00')},
+        })
+
+    def test_soft_deleted_expense_excluded(self):
+        """expense with deleted_at set: as if it never happened"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        deleted = self.add_expense(self.m_friend, [self.m_user, self.m_friend], '30.00')
+        deleted.deleted_at = timezone.now()
+        deleted.save()
+        self.assertEqual(self.balances(), {
+            self.m_user.id: {'EUR': Decimal('45.00')},
+            self.m_friend.id: {'EUR': Decimal('-45.00')},
+            self.m_ghost.id: {},
+        })
+
+    def test_other_groups_expenses_dont_leak(self):
+        """an expense in another group changes nothing in this group's balances"""
+        # same user in both groups: two member rows, only one of which belongs here
+        other = ExpenseGroup.objects.create(name="Flat", currency="EUR", created_by=self.user)
+        rika = make_user("rika@gmail.com", "Rika")
+        m_here = GroupMember.objects.create(group=self.group, user=rika)
+        m_there = GroupMember.objects.create(group=other, user=rika)
+        # must create expense manually as add_expense() use self.group
+        expense = GroupExpense.objects.create(
+            group=other, payer=m_there, logged_by=self.user,
+            amount=Decimal('100.00'), date=date(2026, 10, 20), description="Theirs")
+        GroupExpenseShare.objects.create(expense=expense, member=m_there, share=Decimal('100.00'))
+        self.add_expense(self.m_user, [self.m_user, m_here], '40.00')
+        self.assertEqual(self.balances(), {
+            self.m_user.id: {'EUR': Decimal('20.00')},
+            self.m_friend.id: {},
+            self.m_ghost.id: {},
+            m_here.id: {'EUR': Decimal('-20.00')},
+        })
+
+    def test_accumulates_across_expenses_in_same_currency(self):
+        """two live EUR expenses: each member's balance sums both, so the Σ is exercised"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.add_expense(self.m_friend, [self.m_user, self.m_friend, self.m_ghost], '60.00')
+        # m_user paid 90 and owes 30+20, m_friend paid 60 and owes 30+20, m_ghost owes 30+20
+        balances = self.balances()
+        self.assertEqual(balances, {
+            self.m_user.id: {'EUR': Decimal('40.00')},
+            self.m_friend.id: {'EUR': Decimal('10.00')},
+            self.m_ghost.id: {'EUR': Decimal('-50.00')},
+        })
+        self.assert_sums_to_zero_per_currency(balances)
+
+    def test_left_member_with_history_keeps_balance(self):
+        """contract says any status: leaving doesn't erase a member's ledger history"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        before = self.balances()
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        after = self.balances()
+        self.assertIn(self.m_friend.id, after)
+        self.assertEqual(after, before)
+
+    def test_left_member_without_history_is_empty(self):
+        """LEFT member who never paid nor owed: still a key, empty inner dict"""
+        self.add_expense(self.m_user, [self.m_user, self.m_ghost], '90.00')
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        balances = self.balances()
+        self.assertIn(self.m_friend.id, balances)
+        self.assertEqual(balances[self.m_friend.id], {})
+
+    def test_partial_currency_coverage(self):
+        """in a two-currency group, a member only gets keys for currencies they touched"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        self.add_expense(self.m_friend, [self.m_friend, self.m_ghost], '60000.00', currency='IDR')
+        self.assertEqual(self.balances(), {
+            self.m_user.id: {'EUR': Decimal('45.00')},  # no IDR key
+            self.m_friend.id: {'EUR': Decimal('-45.00'), 'IDR': Decimal('30000.00')},
+            self.m_ghost.id: {'IDR': Decimal('-30000.00')},  # no EUR key
+        })
+
+    def test_zero_balance_in_touched_currency_is_kept(self):
+        """payer is also the sole participant: net 0.00 in EUR, and the key stays"""
+        self.add_expense(self.m_user, [self.m_user], '90.00')
+        self.assertEqual(self.balances(), {
+            self.m_user.id: {'EUR': Decimal('0.00')},
+            self.m_friend.id: {},
+            self.m_ghost.id: {},
+        })
+
+    def test_group_with_no_expenses(self):
+        """empty ledger: every member is a key, no currency anywhere"""
+        other = ExpenseGroup.objects.create(name="Flat", currency="EUR", created_by=self.user)
+        m_rika = GroupMember.objects.create(group=other, user=make_user("rika@gmail.com", "Rika"))
+        m_own = GroupMember.objects.create(group=other, user=self.user)
+        self.assertEqual(group_balances(other), {
+            m_rika.id: {},
+            m_own.id: {},
+        })
