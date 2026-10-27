@@ -1,11 +1,13 @@
 from collections import defaultdict
 from decimal import Decimal
-from typing import Dict, List
+from typing import Dict, List, NamedTuple
 
 from django.db.models import Q
 from django.db.models.aggregates import Sum
 
 from .models import ExpenseGroup, GroupExpenseShare
+
+import heapq
 
 def split_equal(amount: Decimal, num_people: int) -> List[Decimal]:
     """
@@ -90,3 +92,80 @@ def group_balances(group: ExpenseGroup) -> Dict[int, Dict[str, Decimal]]:
     # in the end, e.g.: { 7: { 'IDR': 50000, 'EUR': 10 } }
 
     return { member_id: dict(inner) for member_id, inner in balances.items() }
+
+
+class Transfer(NamedTuple):
+    """one suggested payment: from_member owes to_member this amount in currency"""
+    from_member: int
+    to_member: int
+    currency: str
+    amount: Decimal
+
+
+def who_owes_whom(balances: Dict[int, Dict[str, Decimal]]) -> List[Transfer]:
+    """
+    From the given per-member, per-currency net balances, return a list of
+    transfers that settle the group: who pays whom, how much, in which currency.
+
+    Takes the output of group_balances() unchanged.
+    For each currency, create two sides: members who owe (negative)
+    and members who are owed (positive). They are matched against each other,
+    with largest amounts first.
+
+    Contract:
+    - currencies are settled independently: an IDR debt never pays an
+      EUR credit (cross-currency settlement is out of scope by plan)
+    - a transfer only goes from a negative balance to a positive one;
+      amount is always positive
+    - zero balances (including the kept 0.00 keys) and empty dicts
+      produce nothing
+    - given group_balances' per-currency Σ=0 invariant: after executing
+      every transfer, every balance is exactly 0, and per currency the
+      transferred total equals Σ|negative balances|, never exceeding it
+    - greedy largest-first: each side is matched from the front, largest
+      debt against largest credit; a partially settled head stays at the
+      front until exhausted. The transfer count is small but not guaranteed
+      to be the minimum possible
+    - deterministic: currencies in sorted order, each side sorted once by
+      initial amount descending, with ties by member id ascending.
+      Thus input dict order never leaks into the result
+    """
+    currencies = defaultdict(lambda: { 'creditors': [], 'debtors': [] } )
+
+    for member, inner in balances.items():
+        for currency, amount in inner.items():
+            if amount > 0:
+                currencies[currency]['creditors'].append((member, amount))
+            elif amount < 0:
+                currencies[currency]['debtors'].append((member, -amount))
+
+    transfers = []
+
+    for currency in sorted(currencies):
+        creditors = currencies[currency]['creditors']
+        debtors = currencies[currency]['debtors']
+
+        creditors.sort(key=lambda x: (-x[1], x[0]))
+        debtors.sort(key=lambda x: (-x[1], x[0]))
+        i = j = 0
+        while i < len(debtors) and j < len(creditors):
+            d_id, d_amount = debtors[i]
+            c_id, c_amount = creditors[j]
+            transfer_amount = min(d_amount, c_amount)
+            transfers.append(Transfer(
+                from_member=d_id,
+                to_member=c_id,
+                currency=currency,
+                amount=transfer_amount
+            ))
+            debt, credit = d_amount - transfer_amount, c_amount - transfer_amount
+            if debt == 0:
+                i += 1
+            else:
+                debtors[i] = (d_id, debt)
+            if credit == 0:
+                j += 1
+            else:
+                creditors[j] = (c_id, credit)
+
+    return transfers
