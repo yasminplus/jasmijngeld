@@ -15,7 +15,7 @@ from users.tests import ForceVerifyEmailAPIClient
 
 from expenses.models import ExpenseCategory
 from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember
-from .services import group_balances, split_equal
+from .services import Transfer, group_balances, split_equal, who_owes_whom
 
 
 def make_user(email, first_name="Test"):
@@ -599,7 +599,7 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
 
 
 class GroupBalancesTest(TestCase):
-    """plan step 4: group_balances() per member, per currency"""
+    """group_balances() per member, per currency"""
 
     @classmethod
     def setUpTestData(cls):
@@ -783,3 +783,119 @@ class GroupBalancesTest(TestCase):
             m_rika.id: {},
             m_own.id: {},
         })
+
+
+class WhoOwesWhomTest(TestCase):
+    """who_owes_whom() derives payments from group_balances() output"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = make_user("dewi@gmail.com", "Dewi")
+        cls.group = ExpenseGroup.objects.create(name="Trip", currency="EUR", created_by=cls.user)
+        cls.m_user = GroupMember.objects.create(group=cls.group, user=cls.user)
+        cls.m_friend = GroupMember.objects.create(
+            group=cls.group, user=make_user("putra@gmail.com", "Putra"))
+        cls.m_ghost = GroupMember.objects.create(group=cls.group, display_name="Mom")
+
+    def add_expense(self, payer, participants, amount, currency=None):
+        """create an expense with equal shares, the same way the create view does"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=payer, logged_by=self.user,
+            amount=Decimal(amount), currency=currency or self.group.currency,
+            date=date(2026, 10, 20), description="Test expense")
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+        return expense
+
+    # most tests feed literal balance dicts: no expenses, no DB —
+    # only the end-to-end test at the bottom builds real rows
+
+    def test_two_members_one_transfer(self):
+        """the two-person case: A +50.00 EUR, B -50.00 EUR -> exactly one transfer, B to A"""
+        balances = {1: {'EUR': Decimal('50.00')}, 2: {'EUR': Decimal('-50.00')}}
+        self.assertEqual(who_owes_whom(balances), [
+            Transfer(2, 1, 'EUR', Decimal('50.00')),
+        ])
+
+    def test_one_creditor_two_debtors(self):
+        """the equal-split shape: payer +60, two others -30 each -> two transfers to the payer"""
+        balances = {1: {'EUR': Decimal('60.00')},
+                    2: {'EUR': Decimal('-30.00')},
+                    3: {'EUR': Decimal('-30.00')}}
+        # the two debts tie at 30, so member id ascending decides who pays first
+        self.assertEqual(who_owes_whom(balances), [
+            Transfer(2, 1, 'EUR', Decimal('30.00')),
+            Transfer(3, 1, 'EUR', Decimal('30.00')),
+        ])
+
+    def test_one_debtor_two_creditors(self):
+        """mirror case: one member owes 60, two are owed 30 each"""
+        balances = {1: {'EUR': Decimal('-60.00')},
+                    2: {'EUR': Decimal('30.00')},
+                    3: {'EUR': Decimal('30.00')}}
+        self.assertEqual(who_owes_whom(balances), [
+            Transfer(1, 2, 'EUR', Decimal('30.00')),
+            Transfer(1, 3, 'EUR', Decimal('30.00')),
+        ])
+
+    def test_everyone_settles_exactly(self):
+        """messier balances: each member sends exactly their debt and receives exactly their credit"""
+        balances = {1: {'EUR': Decimal('190.00')},
+                    2: {'EUR': Decimal('20.00')},
+                    3: {'EUR': Decimal('-70.00')},
+                    4: {'EUR': Decimal('-140.00')}}
+        # creditor 1 shrinks to 50 but stays at the front; debtor 3 survives
+        # with 20 left and finishes against creditor 2
+        transfers = who_owes_whom(balances)
+        self.assertEqual(transfers, [
+            Transfer(4, 1, 'EUR', Decimal('140.00')),
+            Transfer(3, 1, 'EUR', Decimal('50.00')),
+            Transfer(3, 2, 'EUR', Decimal('20.00')),
+        ])
+        sent, received = defaultdict(Decimal), defaultdict(Decimal)
+        for t in transfers:
+            sent[t.from_member] += t.amount
+            received[t.to_member] += t.amount
+        for member, inner in balances.items():
+            amount = inner['EUR']
+            self.assertEqual(sent[member], max(-amount, Decimal('0')))
+            self.assertEqual(received[member], max(amount, Decimal('0')))
+
+    def test_currencies_settled_independently(self):
+        """an IDR debt never pays an EUR credit, even when that would be convenient"""
+        # member 1 is owed only IDR; the tempting shortcut would let 2's EUR
+        # debt pay member 1 directly — instead 3 settles one leg in each currency
+        balances = {1: {'IDR': Decimal('50000.00')},
+                    2: {'EUR': Decimal('-50.00')},
+                    3: {'EUR': Decimal('50.00'), 'IDR': Decimal('-50000.00')}}
+        self.assertEqual(who_owes_whom(balances), [
+            Transfer(2, 3, 'EUR', Decimal('50.00')),
+            Transfer(3, 1, 'IDR', Decimal('50000.00')),
+        ])
+
+    def test_settled_members_produce_no_transfers(self):
+        """zero balances (kept 0.00 keys), empty dicts, and a fully settled group all give []"""
+        settled = {1: {'EUR': Decimal('0.00')}, 2: {},
+                   3: {'EUR': Decimal('0.00'), 'IDR': Decimal('0.00')}}
+        self.assertEqual(who_owes_whom(settled), [])
+        # a zero key among real debts neither adds transfers nor changes them
+        mixed = {1: {'EUR': Decimal('60.00')},
+                 2: {'EUR': Decimal('-60.00')},
+                 3: {'EUR': Decimal('0.00')}}
+        self.assertEqual(who_owes_whom(mixed), [
+            Transfer(2, 1, 'EUR', Decimal('60.00')),
+        ])
+
+    def test_from_group_balances_end_to_end(self):
+        """chain add_expense -> group_balances -> who_owes_whom on real rows"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        transfers = who_owes_whom(group_balances(self.group))
+        # m_friend and m_ghost tie at -30 each, so member id ascending orders them
+        first, second = sorted([self.m_friend.id, self.m_ghost.id])
+        self.assertEqual(transfers, [
+            Transfer(first, self.m_user.id, 'EUR', Decimal('30.00')),
+            Transfer(second, self.m_user.id, 'EUR', Decimal('30.00')),
+        ])
