@@ -1,6 +1,10 @@
+from django.utils import timezone
+
 from django.db import transaction
 from rest_framework import filters
-from rest_framework.generics import GenericAPIView, ListCreateAPIView, RetrieveAPIView, get_object_or_404
+from rest_framework.generics import (
+    GenericAPIView, ListCreateAPIView, RetrieveAPIView, RetrieveUpdateDestroyAPIView, get_object_or_404
+)
 from rest_framework.permissions import IsAuthenticated
 
 from users.permissions import IsEmailVerified
@@ -65,6 +69,17 @@ class GroupExpenseView(GenericAPIView):
             (group=self.get_group(),
              deleted_at__isnull=True)
 
+    def generate_shares(self, expense, participants):
+        """
+        split the expense amount equally across participants and write
+        the GroupExpenseShare rows. Shared by expense create and edit
+        """
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+
 
 class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
     filter_backends = [filters.OrderingFilter]
@@ -84,13 +99,48 @@ class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
         # thus save() would complain (i.e. raise a TypeError)
         participants = serializer.validated_data.pop('participants')
         expense = serializer.save(group=group, logged_by=self.request.user)
-        # sorted so who gets the leftover cents doesn't depend on request order
-        members = sorted(participants, key=lambda m: m.id)
-        shares = split_equal(expense.amount, len(members))
-        GroupExpenseShare.objects.bulk_create(
-            GroupExpenseShare(expense=expense, member=member, share=share)
-            for member, share in zip(members, shares))
+        self.generate_shares(expense, participants)
 
 
-class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveAPIView):
-    pass
+class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestroyAPIView):
+    """
+    retrieve, edit (PATCH/PUT) and soft-delete one expense of the group.
+    Visibility rule unchanged from the base view: active member, else 404,
+    so the "any member can edit" rule comes from get_queryset for free,
+    including the rejection of edits to soft-deleted expenses.
+    """
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        """
+        atomic for the same reason as create: the expense and its
+        regenerated shares change together or not at all.
+
+        Shares are always regenerated from scratch: delete every row of
+        this expense, then generate_shares() the new split. Never update
+        share rows in place — an edited participants list must not leave
+        orphans behind. logged_by stays the original creator; an edit
+        doesn't re-log the expense.
+        """
+        participants = serializer.validated_data.pop('participants', None)
+        if participants is None:
+            # PATCH: keep the current participants, re-split the new amount
+            participants = [share.member for share in serializer.instance.shares.all()]
+        # update the expense
+        expense = serializer.save()
+        # delete the old shares
+        expense.shares.all().delete()
+        # regenerate the shares
+        self.generate_shares(expense, participants)
+
+    def perform_destroy(self, instance):
+        """
+        soft delete:
+        set deleted_at (timezone.now()), keep the row and its shares.
+        Everything downstream already filters on deleted_at
+        (list view, group_balances, who_owes_whom). 
+        Leaving the shares in place keeps the delete reversible. 
+        Return 204 like a normal destroy.
+        """
+        instance.deleted_at = timezone.now()
+        instance.save(update_fields=['deleted_at'])
