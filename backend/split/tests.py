@@ -899,3 +899,302 @@ class WhoOwesWhomTest(TestCase):
             Transfer(first, self.m_user.id, 'EUR', Decimal('30.00')),
             Transfer(second, self.m_user.id, 'EUR', Decimal('30.00')),
         ])
+
+
+class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
+    """edit regenerates shares, delete is soft, balances never double-count"""
+
+    def make_expense(self, payer, participants, amount='90.00', **kwargs):
+        """expense with equal shares, the way the create view builds them"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=payer, logged_by=self.user,
+            amount=Decimal(amount), date=date(2026, 10, 20),
+            description="Dinner", **kwargs)
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+        return expense
+
+    def detail_url(self, expense):
+        return reverse('split:expense-retrieveupdatedelete',
+                       kwargs={'group_id': self.group.id, 'id': expense.id})
+
+    # retrieve
+
+    def test_retrieve_existing_expense(self):
+        """GET on the detail url: 200 with the expense's fields, participants hidden"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.get(self.detail_url(expense))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.data.keys()), {
+            'id', 'group', 'amount', 'currency', 'date', 'description',
+            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+        self.assertEqual(response.data['amount'], '90.00')
+        self.assertEqual(response.data['description'], "Dinner")
+        self.assertEqual(response.data['payer'], self.m_user.id)
+
+    # edit
+
+    def test_edit_amount_resplits_shares(self):
+        """PATCH amount 90->60: exactly three fresh shares of 20, no orphans left"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.patch(self.detail_url(expense), {"amount": "60.00"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('20.00'),
+            self.m_friend.id: Decimal('20.00'),
+            self.m_ghost.id: Decimal('20.00')})
+
+    def test_edit_participants_replaces_shares(self):
+        """PATCH participants=[m_user, m_friend]: m_ghost's share gone, two shares of 45"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.patch(self.detail_url(expense), {
+            "participants": [self.m_user.id, self.m_friend.id]}, format='json')
+        self.assertEqual(response.status_code, 200)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('45.00'),
+            self.m_friend.id: Decimal('45.00')})
+
+    def test_edit_amount_only_keeps_participants(self):
+        """PATCH {'amount': ...} without participants: re-split across the current three"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        before = set(GroupExpenseShare.objects.values_list('member', flat=True))
+        response = self.client.patch(self.detail_url(expense), {"amount": "60.00"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        after = set(GroupExpenseShare.objects.values_list('member', flat=True))
+        self.assertEqual(after, before)
+        self.assertEqual(GroupExpenseShare.objects.count(), 3)
+
+    def test_edit_returns_updated_expense(self):
+        """200 with the new values, and participants still hidden from the response"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.patch(self.detail_url(expense), {
+            "amount": "60.00", "description": "Lunch"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.data.keys()), {
+            'id', 'group', 'amount', 'currency', 'date', 'description',
+            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+        self.assertEqual(response.data['amount'], '60.00')
+        self.assertEqual(response.data['description'], "Lunch")
+
+    def test_put_full_update(self):
+        """PUT replaces the whole expense: participants required, shares fully regenerated"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.put(self.detail_url(expense), {
+            "amount": "30.00", "date": "2026-10-21", "description": "Taxi",
+            "payer": self.m_user.id,
+            "participants": [self.m_user.id, self.m_friend.id]}, format='json')
+        self.assertEqual(response.status_code, 200)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('15.00'),
+            self.m_friend.id: Decimal('15.00')})
+        # PUT is not partial: participants missing from the body is a 400, not "keep current"
+        response = self.client.put(self.detail_url(expense), {
+            "amount": "30.00", "date": "2026-10-21", "description": "Taxi",
+            "payer": self.m_user.id}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('participants', response.data)
+
+    def test_edit_validates_like_create(self):
+        """bad payer/participant/amount on edit: 400, expense and its shares untouched"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        url = self.detail_url(expense)
+        # payer from another group, and a non-positive amount, both rejected
+        response = self.client.patch(url, {"payer": self.m_other.id}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('payer', response.data)
+        response = self.client.patch(url, {"amount": "0"}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('amount', response.data)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('90.00'))
+        self.assertEqual(expense.payer, self.m_user)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('30.00'),
+            self.m_friend.id: Decimal('30.00'),
+            self.m_ghost.id: Decimal('30.00')})
+
+    def test_edit_rejects_participants_from_another_group(self):
+        """participants from another group, or who left: 400, shares untouched"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        url = self.detail_url(expense)
+        response = self.client.patch(url, {
+            "participants": [self.m_user.id, self.m_other.id]}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('participants', response.data)
+        self.m_ghost.status = GroupMember.Status.LEFT
+        self.m_ghost.save()
+        response = self.client.patch(url, {
+            "participants": [self.m_user.id, self.m_ghost.id]}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('participants', response.data)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('30.00'),
+            self.m_friend.id: Decimal('30.00'),
+            self.m_ghost.id: Decimal('30.00')})
+
+    def test_any_member_can_edit_not_just_payer(self):
+        """m_friend edits an expense m_user paid and logged: allowed, 200"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.client.force_authenticate(user=self.friend)
+        response = self.client.patch(self.detail_url(expense), {"amount": "60.00"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('60.00'))
+        self.assertEqual(GroupExpenseShare.objects.count(), 3)
+
+    def test_edit_payer_moves_balance_not_shares(self):
+        """swap payer: shares stay 30/30/30, but the +60 flips to the new payer"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.patch(self.detail_url(expense), {"payer": self.m_friend.id}, format='json')
+        self.assertEqual(response.status_code, 200)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('30.00'),
+            self.m_friend.id: Decimal('30.00'),
+            self.m_ghost.id: Decimal('30.00')})
+        self.assertEqual(group_balances(self.group), {
+            self.m_user.id: {'EUR': Decimal('-30.00')},
+            self.m_friend.id: {'EUR': Decimal('60.00')},
+            self.m_ghost.id: {'EUR': Decimal('-30.00')}})
+
+    def test_access_mirrors_create(self):
+        """outsider 404, member who left 404, unauthenticated 401 on GET, PATCH and DELETE"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        url = self.detail_url(expense)
+
+        # non-member reading, updating & deleting a group expense returns 404
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.patch(url, {"amount": "1.00"}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+
+        # member who left reading, updating & deleting a group expense returns 404
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.patch(url, {"amount": "1.00"}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+
+        # unauthenticated user reading, updating & deleting a group expense returns 401
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.assertEqual(self.client.patch(url, {"amount": "1.00"}, format='json').status_code, 401)
+        self.assertEqual(self.client.delete(url).status_code, 401)
+
+        # none of the DELETE attempts soft-deleted anything
+        expense.refresh_from_db()
+        self.assertIsNone(expense.deleted_at)
+
+    def test_unverified_email_rejected(self):
+        """unverified email: 403 on retrieve, edit and delete, nothing changed"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        url = self.detail_url(expense)
+        self.friend.is_verified = False
+        self.friend.save()
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        client.force_authenticate(user=self.friend)
+        self.assertEqual(client.get(url).status_code, 403)
+        self.assertEqual(client.patch(url, {"amount": "1.00"}, format='json').status_code, 403)
+        self.assertEqual(client.delete(url).status_code, 403)
+        expense.refresh_from_db()
+        self.assertIsNone(expense.deleted_at)
+
+    def test_other_group_expense_id_not_reachable(self):
+        """member of both groups: the other group's expense id under this group's url 404s"""
+        both = make_user("rika@gmail.com", "Rika")
+        GroupMember.objects.create(group=self.group, user=both)
+        GroupMember.objects.create(group=self.other_group, user=both)
+        theirs = GroupExpense.objects.create(
+            group=self.other_group, payer=self.m_other, logged_by=self.outsider,
+            amount=Decimal('10.00'), date=date(2026, 10, 20), description="Theirs")
+        url = reverse('split:expense-retrieveupdatedelete',
+                      kwargs={'group_id': self.group.id, 'id': theirs.id})
+        self.client.force_authenticate(user=both)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.patch(url, {"amount": "1.00"}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+
+    def test_edit_rolls_back_when_share_regeneration_fails(self):
+        """bulk_create blows up mid-edit: amount unchanged AND the old shares still intact"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        # assertLogs replaces django.request's AdminEmailHandler, whose traceback rendering
+        # crashes on this Django/Python combo for any 5xx response
+        with patch('split.views.GroupExpenseShare.objects.bulk_create', side_effect=APIException("boom")), \
+                self.assertLogs('django.request', level='ERROR'):
+            response = self.client.patch(self.detail_url(expense), {"amount": "60.00"}, format='json')
+        self.assertEqual(response.status_code, 500)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('90.00'))
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('30.00'),
+            self.m_friend.id: Decimal('30.00'),
+            self.m_ghost.id: Decimal('30.00')})
+
+    def test_logged_by_stays_creator_on_edit(self):
+        """editing doesn't re-log: logged_by keeps pointing at the original user"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.client.force_authenticate(user=self.friend)
+        self.client.patch(self.detail_url(expense), {"amount": "60.00"}, format='json')
+        expense.refresh_from_db()
+        self.assertEqual(expense.logged_by, self.user)
+
+    # delete
+
+    def test_delete_is_soft(self):
+        """DELETE -> 204, but the row and its shares still exist with deleted_at set"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.delete(self.detail_url(expense))
+        self.assertEqual(response.status_code, 204)
+        expense.refresh_from_db()
+        self.assertIsNotNone(expense.deleted_at)
+        self.assertEqual(GroupExpense.objects.count(), 1)  # the row itself survived
+        self.assertEqual(GroupExpenseShare.objects.count(), 3)  # so did its shares
+
+    def test_any_member_can_delete_not_just_payer(self):
+        """m_friend deletes an expense m_user paid and logged: allowed, 204, soft"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.client.force_authenticate(user=self.friend)
+        response = self.client.delete(self.detail_url(expense))
+        self.assertEqual(response.status_code, 204)
+        expense.refresh_from_db()
+        self.assertIsNotNone(expense.deleted_at)
+
+    def test_deleted_expense_gone_from_api(self):
+        """after the delete: GET, PATCH and DELETE on the same URL all 404"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        url = self.detail_url(expense)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.patch(url, {"amount": "1.00"}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+
+    # balance integration, the plan's explicit ask for this step
+
+    def test_balances_after_edit(self):
+        """90 split three ways (+60/-30/-30), edit to 60 -> +40/-20/-20, no double-count"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.client.patch(self.detail_url(expense), {"amount": "60.00"}, format='json')
+        self.assertEqual(group_balances(self.group), {
+            self.m_user.id: {'EUR': Decimal('40.00')},
+            self.m_friend.id: {'EUR': Decimal('-20.00')},
+            self.m_ghost.id: {'EUR': Decimal('-20.00')}})
+
+    def test_balances_after_delete(self):
+        """two expenses, DELETE one through the endpoint -> balances as if only the other existed"""
+        self.make_expense(self.m_user, [self.m_user, self.m_friend], '100.00')
+        deleted = self.make_expense(self.m_friend, [self.m_user, self.m_friend], '60.00')
+        self.assertEqual(self.client.delete(self.detail_url(deleted)).status_code, 204)
+        self.assertEqual(group_balances(self.group), {
+            self.m_user.id: {'EUR': Decimal('50.00')},
+            self.m_friend.id: {'EUR': Decimal('-50.00')},
+            self.m_ghost.id: {}})
