@@ -8,8 +8,8 @@ from rest_framework.generics import (
 from rest_framework.permissions import IsAuthenticated
 
 from users.permissions import IsEmailVerified
-from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember
-from .serializers import ExpenseGroupSerializer, GroupExpenseSerializer
+from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember, Settlement
+from .serializers import ExpenseGroupSerializer, GroupExpenseSerializer, SettlementSerializer
 from .services import split_equal
 
 
@@ -40,10 +40,14 @@ class ExpenseGroupRetrieveView(ExpenseGroupView, RetrieveAPIView):
     pass
 
 
-class GroupExpenseView(GenericAPIView):
+class GroupURLView(GenericAPIView):
+    """
+    base for views scoped to one group via the group_id URL kwarg
+    (expense and settlement endpoints). get_group carries the one
+    visibility rule shared by all of them: active member of the
+    group, else 404.
+    """
     permission_classes = (IsAuthenticated, IsEmailVerified)
-    serializer_class = GroupExpenseSerializer
-    lookup_field = "id"
 
     def get_group(self):
         """
@@ -59,10 +63,15 @@ class GroupExpenseView(GenericAPIView):
             id=self.kwargs['group_id'])
 
     def get_serializer_context(self):
-        # the serializer needs the group to validate payer/participants belong to it
+        # the serializer needs the group to validate member fields belong to it
         context = super().get_serializer_context()
         context['group'] = self.get_group()
         return context
+
+
+class GroupExpenseView(GroupURLView):
+    serializer_class = GroupExpenseSerializer
+    lookup_field = "id"
 
     def get_queryset(self):
         return GroupExpense.objects.filter\
@@ -144,3 +153,24 @@ class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestr
         """
         instance.deleted_at = timezone.now()
         instance.save(update_fields=['deleted_at'])
+
+
+class SettlementListCreateView(GroupURLView, ListCreateAPIView):
+    """
+    list a group's settlements and record a payment between two of its
+    members. Visibility comes from GroupURLView's get_group, and
+    from_member/to_member are GroupMemberFields, so they must be active
+    members of this group, validated for free.
+    """
+    serializer_class = SettlementSerializer
+
+    def get_queryset(self):
+        return Settlement.objects.filter(
+            group=self.get_group(), deleted_at__isnull=True)\
+            .order_by('-date', '-created_at')
+
+    def perform_create(self, serializer):
+        group = self.get_group()
+        serializer.save(
+            group=group, logged_by=self.request.user,
+            currency=serializer.validated_data.get('currency') or group.currency)

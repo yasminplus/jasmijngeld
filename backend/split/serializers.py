@@ -3,7 +3,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from expenses.models import ExpenseCategory
-from .models import ExpenseGroup, GroupExpense, GroupMember
+from .models import ExpenseGroup, GroupExpense, GroupMember, Settlement
 
 
 class GroupMemberSerializer(serializers.ModelSerializer):
@@ -62,3 +62,25 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Duplicate members.")
         return members
 
+
+class SettlementSerializer(serializers.ModelSerializer):
+    from_member = GroupMemberField()
+    to_member = GroupMemberField()
+
+    class Meta:
+        model = Settlement
+        fields = ['id', 'group', 'from_member', 'to_member',
+                  'amount', 'currency', 'date', 'note', 'logged_by', 'created_at']
+        read_only_fields = ['group', 'logged_by', 'created_at']
+        extra_kwargs = {
+            # optional: perform_create falls back to the group's currency
+            'currency': {'required': False},
+            'amount': {'min_value': Decimal('0.01')},
+        }
+
+    def validate(self, attrs):
+        # same rule as the DB's settlement_members_differ constraint, but as a
+        # clean 400 instead of an IntegrityError 500
+        if attrs.get('from_member') == attrs.get('to_member'):
+            raise serializers.ValidationError("from_member and to_member must differ.")
+        return attrs

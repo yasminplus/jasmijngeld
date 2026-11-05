@@ -3,6 +3,7 @@ from django.urls import path
 from .views import (
     ExpenseGroupListCreateView, ExpenseGroupRetrieveView,
     GroupExpenseListCreateView, GroupExpenseRetrieveUpdateDeleteView,
+    SettlementListCreateView,
 )
 
 app_name = 'split'
@@ -13,4 +14,5 @@ urlpatterns = [
     path("groups/<int:group_id>/expenses/", GroupExpenseListCreateView.as_view(), name="expense-listcreate"),
     path("groups/<int:group_id>/expenses/<int:id>",
          GroupExpenseRetrieveUpdateDeleteView.as_view(), name="expense-retrieveupdatedelete"),
+    path("groups/<int:group_id>/settlements/", SettlementListCreateView.as_view(), name="settlement-listcreate"),
 ]

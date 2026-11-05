@@ -7,8 +7,6 @@ from django.db.models.aggregates import Sum
 
 from .models import ExpenseGroup, GroupExpenseShare
 
-import heapq
-
 def split_equal(amount: Decimal, num_people: int) -> List[Decimal]:
     """
     Split an amount equally among num_people, in cents.
@@ -41,23 +39,23 @@ def split_equal(amount: Decimal, num_people: int) -> List[Decimal]:
 def group_balances(group: ExpenseGroup) -> Dict[int, Dict[str, Decimal]]:
     """
     Returns net balance per member and currency for one group:
-    balance[member_id][currency] = Σ(amounts paid) - Σ(shares owed).
+    balance[member_id][currency] = Σ(amounts paid) - Σ(shares owed)
+                                 + Σ(settlements sent) - Σ(settlements received).
 
     Positive balance: the member is owed money. Negative: owes.
     Currencies are never combined into one number, because a group can hold
-    expenses in several currencies. Thus the inner dict can have several keys.
+    expenses and settlements in several currencies. Thus the inner dict
+    can have several keys.
 
     Contract:
     - every member of the group appears as a key, any status, even a
       member with no expenses at all (their inner dict is then empty)
-    - a currency only appears if a member paid or owed in it
-    - soft-deleted expenses (deleted_at set) aren't considered
+    - a currency only appears if a member paid, owed or settled in it
+    - soft-deleted expenses and settlements (deleted_at set) aren't considered
     - invariant: per currency, the balances across members sum to 0,
       since every expense is paid by one member and fully split among
-      members of the same group
-
-    Settlements (plan step 7) will slot in as two more terms under this
-    same grouping (+ Σ sent, - Σ received) — keep the shape friendly to that.
+      members of the same group, and every settlement adds to one member
+      exactly what it subtracts from another
     """
     # initialize the dict for each member, 
     # so a member with no expenses still gets a key
@@ -88,7 +86,29 @@ def group_balances(group: ExpenseGroup) -> Dict[int, Dict[str, Decimal]]:
 
     for row in owed:
         balances[row['member_id']][row['expense__currency']] -= row['total']
+
+    settlements = group.settlements.filter(deleted_at__isnull=True)
     
+    # settlement sent: query Settlement, find from_member_id, currency, sum(amount) grouped by those two
+    sent = (
+        settlements
+        .values('from_member_id', 'currency')
+        .annotate(total=Sum('amount'))
+    )
+
+    # settlement received: query Settlement, find to_member_id, currency, sum(amount) grouped by those two
+    received = (
+        settlements
+        .values('to_member_id', 'currency')
+        .annotate(total=Sum('amount'))
+    )
+
+    for row in sent:
+        balances[row['from_member_id']][row['currency']] += row['total']
+
+    for row in received:
+        balances[row['to_member_id']][row['currency']] -= row['total']
+
     # in the end, e.g.: { 7: { 'IDR': 50000, 'EUR': 10 } }
 
     return { member_id: dict(inner) for member_id, inner in balances.items() }

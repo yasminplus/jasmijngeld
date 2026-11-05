@@ -1,6 +1,6 @@
 from django.conf import settings
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 
 from expenses.models import ExpenseCategory
 from users.models import User
@@ -91,3 +91,40 @@ class GroupExpenseShare(models.Model):
 
     def __str__(self):
         return f'{self.member}: {self.share}'
+
+
+class Settlement(models.Model):
+    """
+    a recorded payment between two members of one group:
+    from_member actually paid to_member this amount in this currency.
+
+    balances-wise it's two terms under the same per-currency grouping
+    as expenses: from_member +amount (paying reduces what they owe),
+    to_member -amount (receiving reduces what they're owed).
+    currency is required. A settlement must state which currency it
+    settles, and cross-currency settlement is out of scope by plan.
+    """
+    group = models.ForeignKey(ExpenseGroup, on_delete=models.PROTECT, related_name="settlements")
+    from_member = models.ForeignKey(
+        GroupMember, on_delete=models.PROTECT, related_name="sent_settlements")
+    to_member = models.ForeignKey(
+        GroupMember, on_delete=models.PROTECT, related_name="received_settlements")
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    currency = models.CharField(max_length=3, choices=settings.CURRENCIES)
+    date = models.DateField()
+    note = models.TextField(max_length=100, blank=True)
+    logged_by = models.ForeignKey(User, on_delete=models.RESTRICT, related_name="logged_settlements")
+    created_at = models.DateTimeField(auto_now_add=True)
+    deleted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            # paying yourself is a no-op, not a settlement
+            models.CheckConstraint(
+                check=~Q(from_member=F('to_member')), name='settlement_members_differ'),
+            models.CheckConstraint(check=Q(amount__gt=0), 
+                name='settlement_amount_positive'),
+        ]
+
+    def __str__(self):
+        return f'{self.from_member} -> {self.to_member}: {self.amount} {self.currency}'
