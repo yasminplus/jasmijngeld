@@ -1,5 +1,6 @@
 from collections import defaultdict
 from decimal import Decimal
+from fractions import Fraction
 from typing import Dict, List, NamedTuple
 
 from django.db.models import Q
@@ -9,7 +10,7 @@ from .models import ExpenseGroup, GroupExpenseShare
 
 def split_equal(amount: Decimal, num_people: int) -> List[Decimal]:
     """
-    Split an amount equally among num_people, in cents.
+    Split an amount equally among num_people, to the cent.
 
     Returns num_people shares that add up exactly to the amount.
     If the amount doesn't divide evenly, the leftover cents go one each 
@@ -34,6 +35,80 @@ def split_equal(amount: Decimal, num_people: int) -> List[Decimal]:
     shares = [Decimal(q + 1) / 100] * int(r)
     shares.extend([Decimal(q) / 100] * (num_people - int(r)))
     return shares
+
+
+def split_weighted(amount: Decimal, weights: List[Decimal]) -> List[Decimal]:
+    """
+    Split an amount across members proportionally to weights, to the cent.
+
+    Built to calculate tax and services for itemized expenses, 
+    but can be used for any proportional split. 
+    weights can be two things: 1) it can be a list of each member's subtotal, 
+    and the tax/service is split proportionally to those subtotals, or
+    2) it can be relative magnitudes, e.g. [1, 2, 3] means the first member 
+    pays 1/6 of the total
+
+    e.g. split_weighted(90, [20, 25, 45]) -> [20, 25, 45]
+         (the weights sum to 90, so each share is exactly its weight)
+         split_weighted(1, [1, 2])       -> [0.33, 0.67]
+         (exact slices aren't cents; the leftover cent goes to
+         the larger fractional remainder)
+
+    Returns len(weights) shares that add up exactly to the amount.
+    The exact slice, amount * weight / total_weight, usually isn't a
+    whole number of cents, so each member's share is rounded, never
+    by more than one cent. e.g. 100.00 over [1, 1, 1] gives
+    33.34 / 33.33 / 33.33, where everyone's exact slice is 33.333...
+    Leftover cents go one each to the largest fractional remainders, 
+    ties broken by list position (pass members sorted by id, as 
+    everywhere else). A zero-weight member keeps its position and
+    gets Decimal('0').
+
+    split_equal(amount, n) is the special case split_weighted(amount, [1]*n).
+
+    Raises ValueError if the amount isn't a positive finite number with
+    at most two decimal places, if any weight isn't finite and
+    non-negative, if there are no weights, or if all weights are zero
+    (nothing to be proportional to). Weights aren't money: no
+    two-decimal-place rule on them.
+    """
+    if len(weights) < 1:
+        raise ValueError("At least one weight is required.")
+    # is_finite first, same reason as the amount: NaN raises InvalidOperation
+    # on comparison, and Infinity would blow up later inside Fraction()
+    if any(not w.is_finite() or w < 0 for w in weights):
+        raise ValueError("Weights must be finite and non-negative.")
+    total_weight = sum(weights)
+    if total_weight == 0:
+        raise ValueError("Weights must sum to a positive number.")
+
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("Amount must be a positive number.")
+    if amount != amount.quantize(Decimal('0.01')):
+        raise ValueError("Amount must have at most two decimal places.")
+
+    cents = int(amount * 100)
+    # floor buat nyimpen hasil pembagian yg rounded-down,
+    # remainder buat nyimpen sisa pembagian yg ga bisa dibagi rata
+    floors, remainders = [], []
+    for w in weights:
+        # kita itung pake Fraction supaya ga ada precision loss, 
+        # karena Decimal / Decimal jadi Decimal tapi dibulatkan ke 28 digit
+        # signifikan (context precision), jadi hasilnya approximate
+        exact = Fraction(cents) * Fraction(w) / Fraction(total_weight)
+        floors.append(exact.numerator // exact.denominator)
+        remainders.append(exact - floors[-1])
+
+    leftover = cents - sum(floors)
+    # range(len(weights)), i.e. 0,1,..n -1 karena kita mau sort indexnya, 
+    # bukan value. remainders kita pake buat basis sorting-nya, 
+    # jadi yg punya remainders paling besar dapat sisa pembagian duluan. 
+    # kalau seri, pakai urutan asli (asc)
+    order = sorted(range(len(weights)), key=lambda i: remainders[i], reverse=True)
+    for idx in order[:leftover]:
+        floors[idx] += 1
+
+    return [Decimal(c) / 100 for c in floors]
 
 
 def group_balances(group: ExpenseGroup) -> Dict[int, Dict[str, Decimal]]:
