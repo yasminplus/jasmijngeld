@@ -1,6 +1,7 @@
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -15,7 +16,7 @@ from users.tests import ForceVerifyEmailAPIClient
 
 from expenses.models import ExpenseCategory
 from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember, Settlement
-from .services import Transfer, group_balances, split_equal, who_owes_whom
+from .services import Transfer, group_balances, split_equal, split_weighted, who_owes_whom
 
 
 def make_user(email, first_name="Test"):
@@ -248,6 +249,121 @@ class SplitEqualTest(SimpleTestCase):
         for n in [0, -1]:
             with self.subTest(n=n), self.assertRaisesMessage(ValueError, "at least 1"):
                 split_equal(Decimal('10.00'), n)
+
+
+class SplitWeightedTest(SimpleTestCase):
+    """proportional split for tax/service distribution"""
+
+    def test_proportional_split(self):
+        """90 across weights 20/25/45 (which sum to 90): shares are the weights themselves"""
+        weights = [Decimal('20'), Decimal('25'), Decimal('45')]
+        self.assertEqual(split_weighted(Decimal('90'), weights), weights)
+
+    def test_fractional_weights(self):
+        """weights aren't money: subtotals, halves and 4dp magnitudes all work"""
+        # monetary subtotals that already sum to the amount: shares are the weights
+        weights = [Decimal('12.34'), Decimal('56.78'), Decimal('30.88')]
+        self.assertEqual(split_weighted(Decimal('100.00'), weights), weights)
+        # true fractions: 10.00 in a 1:3 ratio
+        self.assertEqual(
+            split_weighted(Decimal('10.00'), [Decimal('0.5'), Decimal('1.5')]),
+            [Decimal('2.50'), Decimal('7.50')])
+        # high-precision weights: exact only because the math runs in Fraction,
+        # not Decimal division with its 28-digit context rounding
+        self.assertEqual(
+            split_weighted(Decimal('3.00'),
+                           [Decimal('0.0001'), Decimal('0.0002'), Decimal('0.0003')]),
+            [Decimal('0.50'), Decimal('1'), Decimal('1.50')])
+
+    def test_leftover_cent_goes_to_largest_remainder(self):
+        """1.00 across weights 1/2: floors give 0.33/0.66, the cent goes to the bigger remainder"""
+        self.assertEqual(
+            split_weighted(Decimal('1.00'), [Decimal('1'), Decimal('2')]),
+            [Decimal('0.33'), Decimal('0.67')])
+
+    def test_remainder_tie_broken_by_position(self):
+        """0.01 across equal weights 1/1: equal remainders, the earlier position gets the cent"""
+        self.assertEqual(
+            split_weighted(Decimal('0.01'), [Decimal('1'), Decimal('1')]),
+            [Decimal('0.01'), Decimal('0')])
+
+    def test_multi_cent_leftover_with_tie(self):
+        """0.13 over [1,1,3]: two cents to two different members; positions 0/1 tie, only 0 gets one"""
+        self.assertEqual(
+            split_weighted(Decimal('0.13'), [Decimal('1'), Decimal('1'), Decimal('3')]),
+            [Decimal('0.03'), Decimal('0.02'), Decimal('0.08')])
+
+    def test_identity_with_split_equal(self):
+        """uniform weights are equal split: split_weighted(a, [1]*n) == split_equal(a, n)"""
+        amounts = ['0.01', '1.00', '10.01', '100.00', '999999999999.99']
+        for amount in amounts:
+            for n in range(1, 10):
+                with self.subTest(amount=amount, n=n):
+                    self.assertEqual(
+                        split_weighted(Decimal(amount), [Decimal(1)] * n),
+                        split_equal(Decimal(amount), n))
+
+    def test_zero_weight_member_gets_zero(self):
+        """100 across weights 1/0/3: the middle member gets exactly 0, the others 25 and 75"""
+        self.assertEqual(
+            split_weighted(Decimal('100.00'), [Decimal('1'), Decimal('0'), Decimal('3')]),
+            [Decimal('25'), Decimal('0'), Decimal('75')])
+        # a zero-weight member can never absorb a leftover cent: its remainder is exactly 0
+        self.assertEqual(
+            split_weighted(Decimal('1.00'), [Decimal('0'), Decimal('1'), Decimal('2')]),
+            [Decimal('0'), Decimal('0.33'), Decimal('0.67')])
+
+    def test_max_amount_with_uneven_weights(self):
+        """the max_digits=14 boundary amount with a 2:3 split still sums exactly"""
+        self.assertEqual(
+            split_weighted(Decimal('999999999999.99'), [Decimal('2'), Decimal('3')]),
+            [Decimal('400000000000'), Decimal('599999999999.99')])
+
+    def test_shares_always_sum_to_amount(self):
+        """property test: over amounts and weight sets, len matches, the sum is exact,
+        and every share is within one cent of its perfect proportion"""
+        cases = [
+            ('100.00', [1, 2, 3]),
+            ('0.03', [7, 3]),
+            ('10.05', [5, 5, 5, 5]),
+            ('123.45', [999, 1]),
+            ('1.00', [1, 1, 1]),
+            ('999.99', [2, 3, 5, 7, 11]),
+            ('100.00', [0, 1, 3]),        # a zero-weight member under the invariant net
+            ('100.00', ['0.5', '1.5']),   # fractional weights, str so Decimal() parses them
+        ]
+        for amount_str, raw_weights in cases:
+            with self.subTest(amount=amount_str, weights=raw_weights):
+                amount = Decimal(amount_str)
+                weights = [Decimal(w) for w in raw_weights]
+                shares = split_weighted(amount, weights)
+                self.assertEqual(len(shares), len(weights))
+                self.assertEqual(sum(shares), amount)
+                # every share within one cent of its exact slice
+                total = sum(weights)
+                for share, weight in zip(shares, weights):
+                    perfect = Fraction(amount) * Fraction(weight) / Fraction(total)
+                    self.assertLessEqual(abs(Fraction(share) - perfect), Fraction(1, 100))
+
+    def test_amount_and_weight_validation(self):
+        """non-positive or 3dp amounts, negative/empty/all-zero/NaN/Inf weights: ValueError each"""
+        for amount, message in [('0', 'positive'), ('-10.00', 'positive'), ('NaN', 'positive'),
+                                ('Infinity', 'positive'), ('10.005', 'two decimal places')]:
+            with self.subTest(amount=amount), self.assertRaisesMessage(ValueError, message):
+                split_weighted(Decimal(amount), [Decimal(1)])
+        for weights, message in [([], 'At least one weight'),
+                                 ([Decimal(-1)], 'finite and non-negative'),
+                                 ([Decimal(1), Decimal('NaN')], 'finite and non-negative'),
+                                 ([Decimal('Infinity'), Decimal(2)], 'finite and non-negative'),
+                                 ([Decimal(0), Decimal(0)], 'positive number')]:
+            with self.subTest(weights=weights), self.assertRaisesMessage(ValueError, message):
+                split_weighted(Decimal('10.00'), weights)
+
+    def test_weights_with_trailing_zeros(self):
+        """Decimal('20.000') as a weight is fine: weights aren't money, no 2dp rule"""
+        self.assertEqual(
+            split_weighted(Decimal('90'), [Decimal('20.000'), Decimal('25'), Decimal('45.00')]),
+            [Decimal('20'), Decimal('25'), Decimal('45')])
 
 
 class GroupExpenseViewTestBase(APITestCase):
