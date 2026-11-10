@@ -394,7 +394,8 @@ class GroupExpenseViewTestBase(APITestCase):
             "date": "2026-10-20",
             "description": "Dinner",
             "payer": self.m_user.id,
-            "participants": [self.m_user.id, self.m_friend.id, self.m_ghost.id],
+            "split": {"mode": "EQUAL",
+                      "participants": [self.m_user.id, self.m_friend.id, self.m_ghost.id]},
         }
         data.update(overrides)
         return data
@@ -430,17 +431,19 @@ class GroupExpenseCreateTest(GroupExpenseViewTestBase):
 
     def test_extra_cent_goes_to_lowest_member_id_regardless_of_request_order(self):
         ids = [self.m_ghost.id, self.m_friend.id, self.m_user.id]
-        self.post(amount="100.00", participants=ids)
+        self.post(amount="100.00", split={"mode": "EQUAL", "participants": ids})
         lowest = min(ids)
         self.assertEqual(GroupExpenseShare.objects.get(member_id=lowest).share, Decimal('33.34'))
 
     def test_only_selected_participants_get_shares(self):
-        self.post(amount="50.00", participants=[self.m_user.id, self.m_friend.id])
+        self.post(amount="50.00",
+                  split={"mode": "EQUAL", "participants": [self.m_user.id, self.m_friend.id]})
         self.assertEqual(GroupExpenseShare.objects.count(), 2)
         self.assertFalse(GroupExpenseShare.objects.filter(member=self.m_ghost).exists())
 
     def test_payer_does_not_have_to_be_a_participant(self):
-        response = self.post(payer=self.m_user.id, participants=[self.m_friend.id])
+        response = self.post(payer=self.m_user.id,
+                             split={"mode": "EQUAL", "participants": [self.m_friend.id]})
         self.assertEqual(response.status_code, 201)
         self.assertEqual(GroupExpenseShare.objects.get().member, self.m_friend)
 
@@ -449,10 +452,11 @@ class GroupExpenseCreateTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(GroupExpense.objects.get().payer, self.m_ghost)
 
-    def test_response_hides_participants_and_group_in_body_is_ignored(self):
+    def test_response_hides_split_and_group_in_body_is_ignored(self):
         response = self.post(group=self.other_group.id)
         self.assertEqual(response.status_code, 201)
-        self.assertNotIn('participants', response.data)
+        self.assertNotIn('split', response.data)
+        self.assertEqual(response.data['split_mode'], "EQUAL")
         self.assertEqual(GroupExpense.objects.get().group, self.group)
 
     def test_logged_by_in_body_is_ignored(self):
@@ -500,8 +504,9 @@ class GroupExpenseCreateTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['group'], self.group.id)
+        self.assertEqual(response.data['split_mode'], "EQUAL")
         self.assertEqual(response.data['amount'], '90.00')
         self.assertEqual(response.data['currency'], 'EUR')
         self.assertEqual(response.data['date'], '2026-10-20')
@@ -551,26 +556,25 @@ class GroupExpenseValidationTest(GroupExpenseViewTestBase):
         self.assert_rejected('payer', payer=999999)
 
     def test_participant_from_another_group_rejected(self):
-        self.assert_rejected('participants', participants=[self.m_user.id, self.m_other.id])
+        self.assert_rejected('split', split={"mode": "EQUAL",
+                                             "participants": [self.m_user.id, self.m_other.id]})
 
     def test_participant_who_left_rejected(self):
         self.m_friend.status = GroupMember.Status.LEFT
         self.m_friend.save()
-        self.assert_rejected('participants', participants=[self.m_user.id, self.m_friend.id])
+        self.assert_rejected('split', split={"mode": "EQUAL",
+                                             "participants": [self.m_user.id, self.m_friend.id]})
 
     def test_duplicate_participants_rejected(self):
-        self.assert_rejected('participants', participants=[self.m_user.id, self.m_user.id])
+        self.assert_rejected('split', split={"mode": "EQUAL",
+                                             "participants": [self.m_user.id, self.m_user.id]})
 
     def test_empty_participants_rejected(self):
-        self.assert_rejected('participants', participants=[])
+        self.assert_rejected('split', split={"mode": "EQUAL", "participants": []})
 
     def test_missing_participants_rejected(self):
-        data = self.payload()
-        del data['participants']
-        response = self.client.post(self.url, data, format='json')
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('participants', response.data)
-        self.assert_nothing_created()
+        # equal mode without a participants key at all
+        self.assert_rejected('split', split={"mode": "EQUAL"})
 
     def test_amount_with_three_decimals_rejected(self):
         # split_equal would raise ValueError; the serializer should reject it first with a 400
@@ -699,7 +703,7 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
         item = response.data['results'][0]
         self.assertEqual(set(item.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
 
     def test_pagination_second_page(self):
         for i in range(51):
@@ -1040,13 +1044,13 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
     # retrieve
 
     def test_retrieve_existing_expense(self):
-        """GET on the detail url: 200 with the expense's fields, participants hidden"""
+        """GET on the detail url: 200 with the expense's fields, split hidden"""
         expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
         response = self.client.get(self.detail_url(expense))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['amount'], '90.00')
         self.assertEqual(response.data['description'], "Dinner")
         self.assertEqual(response.data['payer'], self.m_user.id)
@@ -1065,10 +1069,11 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
             self.m_ghost.id: Decimal('20.00')})
 
     def test_edit_participants_replaces_shares(self):
-        """PATCH participants=[m_user, m_friend]: m_ghost's share gone, two shares of 45"""
+        """PATCH split EQUAL [m_user, m_friend]: m_ghost's share gone, two shares of 45"""
         expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
         response = self.client.patch(self.detail_url(expense), {
-            "participants": [self.m_user.id, self.m_friend.id]}, format='json')
+            "split": {"mode": "EQUAL",
+                      "participants": [self.m_user.id, self.m_friend.id]}}, format='json')
         self.assertEqual(response.status_code, 200)
         shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
         self.assertEqual(shares, {
@@ -1086,35 +1091,37 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
         self.assertEqual(GroupExpenseShare.objects.count(), 3)
 
     def test_edit_returns_updated_expense(self):
-        """200 with the new values, and participants still hidden from the response"""
+        """200 with the new values, and split still hidden from the response"""
         expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
         response = self.client.patch(self.detail_url(expense), {
             "amount": "60.00", "description": "Lunch"}, format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['amount'], '60.00')
         self.assertEqual(response.data['description'], "Lunch")
 
     def test_put_full_update(self):
-        """PUT replaces the whole expense: participants required, shares fully regenerated"""
+        """PUT replaces the whole expense: the split regenerates the shares fully"""
         expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
         response = self.client.put(self.detail_url(expense), {
             "amount": "30.00", "date": "2026-10-21", "description": "Taxi",
             "payer": self.m_user.id,
-            "participants": [self.m_user.id, self.m_friend.id]}, format='json')
+            "split": {"mode": "EQUAL",
+                      "participants": [self.m_user.id, self.m_friend.id]}}, format='json')
         self.assertEqual(response.status_code, 200)
         shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
         self.assertEqual(shares, {
             self.m_user.id: Decimal('15.00'),
             self.m_friend.id: Decimal('15.00')})
-        # PUT is not partial: participants missing from the body is a 400, not "keep current"
+        # PUT without a split is allowed: split is optional in every verb,
+        # and the shares from the PUT above stay as they are
         response = self.client.put(self.detail_url(expense), {
             "amount": "30.00", "date": "2026-10-21", "description": "Taxi",
             "payer": self.m_user.id}, format='json')
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('participants', response.data)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(GroupExpenseShare.objects.count(), 2)
 
     def test_edit_validates_like_create(self):
         """bad payer/participant/amount on edit: 400, expense and its shares untouched"""
@@ -1141,15 +1148,17 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
         expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
         url = self.detail_url(expense)
         response = self.client.patch(url, {
-            "participants": [self.m_user.id, self.m_other.id]}, format='json')
+            "split": {"mode": "EQUAL",
+                      "participants": [self.m_user.id, self.m_other.id]}}, format='json')
         self.assertEqual(response.status_code, 400)
-        self.assertIn('participants', response.data)
+        self.assertIn('split', response.data)
         self.m_ghost.status = GroupMember.Status.LEFT
         self.m_ghost.save()
         response = self.client.patch(url, {
-            "participants": [self.m_user.id, self.m_ghost.id]}, format='json')
+            "split": {"mode": "EQUAL",
+                      "participants": [self.m_user.id, self.m_ghost.id]}}, format='json')
         self.assertEqual(response.status_code, 400)
-        self.assertIn('participants', response.data)
+        self.assertIn('split', response.data)
         shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
         self.assertEqual(shares, {
             self.m_user.id: Decimal('30.00'),
@@ -1314,6 +1323,354 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
             self.m_user.id: {'EUR': Decimal('50.00')},
             self.m_friend.id: {'EUR': Decimal('-50.00')},
             self.m_ghost.id: {}})
+
+
+class GroupExpenseExactSplitTest(GroupExpenseViewTestBase):
+    """exact split mode through the API"""
+
+    def exact_payload(self, **overrides):
+        data = {
+            "amount": "60.00",
+            "date": "2026-10-20",
+            "description": "Dinner",
+            "payer": self.m_user.id,
+            "split": {"mode": "EXACT", "shares": [
+                {"member": self.m_user.id, "amount": "37.50"},
+                {"member": self.m_friend.id, "amount": "22.50"}]},
+        }
+        data.update(overrides)
+        return data
+
+    def post_exact(self, **overrides):
+        return self.client.post(self.url, self.exact_payload(**overrides), format='json')
+
+    def detail_url(self, expense):
+        return reverse('split:expense-retrieveupdatedelete',
+                       kwargs={'group_id': self.group.id, 'id': expense.id})
+
+    def make_exact_expense(self):
+        """an EXACT-split expense straight into the ORM, 37.50 + 22.50 = 60.00"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=self.m_user, logged_by=self.user,
+            amount=Decimal('60.00'), currency="EUR",
+            date=date(2026, 10, 20), description="Dinner",
+            split_mode=GroupExpense.SplitMode.EXACT)
+        GroupExpenseShare.objects.create(expense=expense, member=self.m_user, share=Decimal('37.50'))
+        GroupExpenseShare.objects.create(expense=expense, member=self.m_friend, share=Decimal('22.50'))
+        return expense
+
+    # create
+
+    def test_create_exact_expense(self):
+        """201, shares stored exactly as given, split_mode EXACT in db and response"""
+        response = self.post_exact()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['split_mode'], "EXACT")
+        expense = GroupExpense.objects.get()
+        self.assertEqual(expense.split_mode, GroupExpense.SplitMode.EXACT)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('37.50'),
+            self.m_friend.id: Decimal('22.50')})
+
+    def test_payer_does_not_have_to_be_in_exact_shares(self):
+        """payer paid, someone else owes it all: a single share, payer absent"""
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": self.m_friend.id, "amount": "60.00"}]})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(GroupExpenseShare.objects.count(), 1)
+        share = GroupExpenseShare.objects.get()
+        self.assertEqual(share.member, self.m_friend)
+        self.assertEqual(share.share, Decimal('60.00'))
+
+    def test_amount_at_max_digits_as_one_exact_share(self):
+        """the biggest storable amount given wholesale to one member"""
+        response = self.post_exact(amount="999999999999.99", split={"mode": "EXACT", "shares": [
+            {"member": self.m_user.id, "amount": "999999999999.99"}]})
+        self.assertEqual(response.status_code, 201)
+        expense = GroupExpense.objects.get()
+        self.assertEqual(expense.amount, Decimal('999999999999.99'))
+        self.assertEqual([s.share for s in expense.shares.all()], [Decimal('999999999999.99')])
+
+    def test_create_without_split_rejected(self):
+        """a create body with no split at all: 400, nothing created"""
+        payload = self.exact_payload()
+        del payload['split']
+        response = self.client.post(self.url, payload, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assert_nothing_created()
+
+    def test_shares_sum_off_by_a_cent_rejected(self):
+        """client arithmetic can be wrong: 37.50 + 22.50 != 60.01 -> 400"""
+        response = self.post_exact(amount="60.01")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('non_field_errors', response.data)
+        self.assert_nothing_created()
+
+    def test_zero_and_negative_share_amounts_rejected(self):
+        """min_value=0.01 per share: the other share compensates so Σ still
+        equals the amount and only the per-share floor can reject"""
+        for share_amount, other_amount in [("0", "60.00"), ("-5.00", "65.00")]:
+            with self.subTest(amount=share_amount):
+                response = self.post_exact(split={"mode": "EXACT", "shares": [
+                    {"member": self.m_user.id, "amount": share_amount},
+                    {"member": self.m_friend.id, "amount": other_amount}]})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('split', response.data)
+                self.assertNotIn('non_field_errors', response.data)
+        self.assert_nothing_created()
+
+    def test_duplicate_member_in_shares_rejected(self):
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": self.m_user.id, "amount": "30.00"},
+            {"member": self.m_user.id, "amount": "30.00"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_empty_shares_list_rejected(self):
+        """shares: [] is not a valid exact split: 400, nothing created"""
+        response = self.post_exact(split={"mode": "EXACT", "shares": []})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_missing_shares_key_rejected(self):
+        # exact mode without a shares key at all
+        response = self.post_exact(split={"mode": "EXACT"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_share_member_from_another_group_rejected(self):
+        """the member of a share must be an active member of this group"""
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": self.m_other.id, "amount": "60.00"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_share_member_who_left_rejected(self):
+        self.m_friend.status = GroupMember.Status.LEFT
+        self.m_friend.save()
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": self.m_friend.id, "amount": "60.00"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_nonexistent_share_member_rejected(self):
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": 999999, "amount": "60.00"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_share_amount_with_three_decimals_rejected(self):
+        """a share is money like the amount itself: decimal_places=2"""
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": self.m_user.id, "amount": "37.505"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_share_amount_over_max_digits_rejected(self):
+        # max_digits=14, decimal_places=2, so at most 12 integer digits per share
+        response = self.post_exact(split={"mode": "EXACT", "shares": [
+            {"member": self.m_user.id, "amount": "1000000000000.00"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_mode_field_pairing_enforced(self):
+        """equal rejects shares, exact rejects participants"""
+        response = self.post_exact(split={"mode": "EXACT",
+                                          "participants": [self.m_user.id]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        response = self.post_exact(split={"mode": "EQUAL", "shares": [
+            {"member": self.m_user.id, "amount": "60.00"}]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    def test_unknown_mode_rejected(self):
+        response = self.post_exact(split={"mode": "ASBUN",
+                                          "participants": [self.m_user.id]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('split', response.data)
+        self.assert_nothing_created()
+
+    # edit semantics
+
+    def test_amount_change_without_split_rejected(self):
+        """the exact amounts can't be trusted to still sum: 400, nothing changed"""
+        expense = self.make_exact_expense()
+        response = self.client.patch(self.detail_url(expense), {"amount": "50.00"}, format='json')
+        self.assertEqual(response.status_code, 400)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('60.00'))
+        self.assertEqual(GroupExpenseShare.objects.count(), 2)
+
+    def test_unchanged_amount_update_is_a_noop(self):
+        """resending the same amount is not a change: 200, shares untouched"""
+        expense = self.make_exact_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "amount": "60.00", "description": "Dinner out"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('37.50'),
+            self.m_friend.id: Decimal('22.50')})
+
+    def test_edit_with_new_exact_split(self):
+        """amount + matching split together: shares replaced, mode stays EXACT"""
+        expense = self.make_exact_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "amount": "50.00",
+            "split": {"mode": "EXACT", "shares": [
+                {"member": self.m_user.id, "amount": "20.00"},
+                {"member": self.m_friend.id, "amount": "30.00"}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['split_mode'], "EXACT")
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('20.00'),
+            self.m_friend.id: Decimal('30.00')})
+
+    def test_edit_with_split_only_uses_current_amount(self):
+        """PATCH an exact split without amount: the sum is checked against
+        the stored amount, matching shares replace the old ones"""
+        expense = self.make_exact_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "EXACT", "shares": [
+                {"member": self.m_user.id, "amount": "10.00"},
+                {"member": self.m_friend.id, "amount": "50.00"}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['amount'], '60.00')
+        self.assertEqual(response.data['split_mode'], "EXACT")
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('60.00'))
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('10.00'),
+            self.m_friend.id: Decimal('50.00')})
+
+    def test_split_only_patch_must_sum_to_current_amount(self):
+        """PATCH exact shares without amount that don't sum to the stored
+        amount: 400, shares untouched"""
+        expense = self.make_exact_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "EXACT", "shares": [
+                {"member": self.m_user.id, "amount": "10.00"},
+                {"member": self.m_friend.id, "amount": "10.00"}]}}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('non_field_errors', response.data)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('60.00'))
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('37.50'),
+            self.m_friend.id: Decimal('22.50')})
+
+    def test_put_exact_expense(self):
+        """PUT replaces the whole expense: amount, payer and exact shares in one go"""
+        expense = self.make_exact_expense()
+        url = self.detail_url(expense)
+        response = self.client.put(url, {
+            "amount": "30.00", "date": "2026-10-21", "description": "Taxi",
+            "payer": self.m_user.id,
+            "split": {"mode": "EXACT", "shares": [
+                {"member": self.m_user.id, "amount": "25.00"},
+                {"member": self.m_friend.id, "amount": "5.00"}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['amount'], '30.00')
+        self.assertEqual(response.data['split_mode'], "EXACT")
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('25.00'),
+            self.m_friend.id: Decimal('5.00')})
+        # PUT without a split is allowed: the amount is unchanged, so the shares stay
+        response = self.client.put(url, {
+            "amount": "30.00", "date": "2026-10-21", "description": "Taxi",
+            "payer": self.m_user.id}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(GroupExpenseShare.objects.count(), 2)
+        # PUT that changes the amount without a split is rejected, like PATCH
+        response = self.client.put(url, {
+            "amount": "40.00", "date": "2026-10-21", "description": "Taxi",
+            "payer": self.m_user.id}, format='json')
+        self.assertEqual(response.status_code, 400)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('30.00'))
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('25.00'),
+            self.m_friend.id: Decimal('5.00')})
+
+    def test_switch_exact_to_equal(self):
+        """a split payload can change the mode: shares become an equal split"""
+        expense = self.make_exact_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "EQUAL", "participants": [
+                self.m_user.id, self.m_friend.id, self.m_ghost.id]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['split_mode'], "EQUAL")
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('20.00'),
+            self.m_friend.id: Decimal('20.00'),
+            self.m_ghost.id: Decimal('20.00')})
+
+    def test_switch_equal_to_exact(self):
+        self.post()  # the base payload: 90.00 split equally three ways
+        expense = GroupExpense.objects.get()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "EXACT", "shares": [
+                {"member": self.m_user.id, "amount": "70.00"},
+                {"member": self.m_ghost.id, "amount": "20.00"}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['split_mode'], "EXACT")
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('70.00'),
+            self.m_ghost.id: Decimal('20.00')})
+
+    # delete
+
+    def test_delete_exact_expense_is_soft(self):
+        """DELETE -> 204, but the row and its exact shares survive for reversal"""
+        expense = self.make_exact_expense()
+        response = self.client.delete(self.detail_url(expense))
+        self.assertEqual(response.status_code, 204)
+        expense.refresh_from_db()
+        self.assertIsNotNone(expense.deleted_at)
+        self.assertEqual(GroupExpense.objects.count(), 1)  # the row itself survived
+        self.assertEqual(GroupExpenseShare.objects.count(), 2)  # so did its shares
+
+    # integration
+
+    def test_balances_with_exact_split(self):
+        """downstream is mode-blind: balances come out of the shares either way"""
+        self.post_exact()
+        self.assertEqual(group_balances(self.group), {
+            self.m_user.id: {'EUR': Decimal('22.50')},  # paid 60.00, owes 37.50
+            self.m_friend.id: {'EUR': Decimal('-22.50')},
+            self.m_ghost.id: {}})
+
+    def test_shares_always_sum_to_amount_contract(self):
+        """the one promise every mode must keep: Σ shares == amount, in both modes"""
+        for mode, body in [
+                ("EQUAL", {"mode": "EQUAL", "participants": [self.m_user.id, self.m_friend.id]}),
+                ("EXACT", {"mode": "EXACT", "shares": [
+                    {"member": self.m_user.id, "amount": "41.00"},
+                    {"member": self.m_friend.id, "amount": "49.00"}]})]:
+            with self.subTest(mode=mode):
+                response = self.client.post(self.url, self.exact_payload(
+                    amount="90.00", split=body), format='json')
+                self.assertEqual(response.status_code, 201)
+                expense = GroupExpense.objects.get(split_mode=mode)
+                self.assertEqual(sum(s.share for s in expense.shares.all()), expense.amount)
 
 
 class SettlementTest(GroupExpenseViewTestBase):
