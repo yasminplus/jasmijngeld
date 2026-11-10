@@ -57,6 +57,10 @@ class GroupMember(models.Model):
 
 
 class GroupExpense(models.Model):
+    class SplitMode(models.TextChoices):
+        EQUAL = 'EQUAL', 'Equal'
+        EXACT = 'EXACT', 'Exact'
+
     group = models.ForeignKey(ExpenseGroup, on_delete=models.PROTECT, related_name="expenses")
     amount = models.DecimalField(max_digits=14, decimal_places=2)
     currency = models.CharField(max_length=3, choices=settings.CURRENCIES)  # defaults to group currency
@@ -64,6 +68,10 @@ class GroupExpense(models.Model):
     description = models.TextField(max_length=100)
     category = models.ForeignKey(ExpenseCategory, null=True, blank=True, on_delete=models.PROTECT)
     payer = models.ForeignKey(GroupMember, on_delete=models.PROTECT, related_name="paid_expenses")
+    # how the shares were derived; stored because edit semantics depend on it
+    # (an amount-only PATCH re-splits equally, but must 400 on an exact split)
+    split_mode = models.CharField(max_length=10, choices=SplitMode.choices,
+                                  default=SplitMode.EQUAL)
     logged_by = models.ForeignKey(User, on_delete=models.RESTRICT, related_name="logged_group_expenses")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

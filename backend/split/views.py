@@ -10,7 +10,6 @@ from rest_framework.permissions import IsAuthenticated
 from users.permissions import IsEmailVerified
 from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember, Settlement
 from .serializers import ExpenseGroupSerializer, GroupExpenseSerializer, SettlementSerializer
-from .services import split_equal
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -78,16 +77,18 @@ class GroupExpenseView(GroupURLView):
             (group=self.get_group(),
              deleted_at__isnull=True)
 
-    def generate_shares(self, expense, participants):
+    def generate_shares(self, expense, pairs):
         """
-        split the expense amount equally across participants and write
-        the GroupExpenseShare rows. Shared by expense create and edit
+        write the GroupExpenseShare rows from a resolved split:
+        a list of (member, amount) pairs. 
+        Mode resolution (equal/exact) already happens in the
+        serializer's validate, which is also where Σ(shares) == amount
+        is enforced. At this point, the pairs are already correct, 
+        so this never branches on mode and never computes anything.
         """
-        members = sorted(participants, key=lambda m: m.id)
-        shares = split_equal(expense.amount, len(members))
         GroupExpenseShare.objects.bulk_create(
-            GroupExpenseShare(expense=expense, member=member, share=share)
-            for member, share in zip(members, shares))
+            GroupExpenseShare(expense=expense, member=member, share=amount)
+            for member, amount in pairs)
 
 
 class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
@@ -100,15 +101,19 @@ class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
         atomic because the expense and its shares must be created together.
         If creating the shares fails, the expense is rolled back too,
         so we never keep an expense without shares.
+
+        the split arrives already resolved by the serializer's validate:
+        {'mode': ..., 'pairs': [(member, amount), ...]}.
+        This resolved split is always present on create (otherwise validate
+        would raise an error). 
+        We pop it because it isn't a GroupExpense field, so that save() 
+        would not complain.
         """
         group = self.get_group()
-        # at this point, the expense is already validated because 
-        # create() calls is_valid() before perform_create.
-        # we pop because participants isn't a GroupExpense field,
-        # thus save() would complain (i.e. raise a TypeError)
-        participants = serializer.validated_data.pop('participants')
-        expense = serializer.save(group=group, logged_by=self.request.user)
-        self.generate_shares(expense, participants)
+        split = serializer.validated_data.pop('split')
+        expense = serializer.save(group=group, logged_by=self.request.user,
+                                  split_mode=split['mode'])
+        self.generate_shares(expense, split['pairs'])
 
 
 class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestroyAPIView):
@@ -125,22 +130,23 @@ class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestr
         atomic for the same reason as create: the expense and its
         regenerated shares change together or not at all.
 
-        Shares are always regenerated from scratch: delete every row of
-        this expense, then generate_shares() the new split. Never update
-        share rows in place — an edited participants list must not leave
-        orphans behind. logged_by stays the original creator; an edit
-        doesn't re-log the expense.
+        the serializer resolved the split policy: validated_data carries
+        'split' exactly when something about the split changed — a split
+        payload was sent, or the amount changed on an EQUAL expense.
+        Absent means "shares untouched" (e.g. a description-only edit),
+        and split_mode is written only when a split is present, so the
+        column can never drift from the rows. When present, shares are
+        regenerated from scratch: delete every row, then generate_shares()
+        the new pairs — never update rows in place, an edited participants
+        list must not leave orphans. logged_by stays the original creator.
         """
-        participants = serializer.validated_data.pop('participants', None)
-        if participants is None:
-            # PATCH: keep the current participants, re-split the new amount
-            participants = [share.member for share in serializer.instance.shares.all()]
-        # update the expense
-        expense = serializer.save()
-        # delete the old shares
-        expense.shares.all().delete()
-        # regenerate the shares
-        self.generate_shares(expense, participants)
+        split = serializer.validated_data.pop('split', None)
+        if split:
+            expense = serializer.save(split_mode=split['mode'])
+            expense.shares.all().delete()
+            self.generate_shares(expense, split['pairs'])
+        else:
+            serializer.save()
 
     def perform_destroy(self, instance):
         """
