@@ -16,7 +16,7 @@ from users.tests import ForceVerifyEmailAPIClient
 
 from expenses.models import ExpenseCategory
 from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember, Settlement
-from .services import Transfer, group_balances, split_equal, split_weighted, who_owes_whom
+from .services import Transfer, group_balances, itemized_shares, split_equal, split_weighted, who_owes_whom
 
 
 def make_user(email, first_name="Test"):
@@ -364,6 +364,148 @@ class SplitWeightedTest(SimpleTestCase):
         self.assertEqual(
             split_weighted(Decimal('90'), [Decimal('20.000'), Decimal('25'), Decimal('45.00')]),
             [Decimal('20'), Decimal('25'), Decimal('45')])
+
+
+class SplitItemizedTest(SimpleTestCase):
+    """the itemized pipeline: per-item weighted splits + proportional tax/service"""
+
+    def test_shared_items_with_tax(self):
+        """uniform weights: 30.00 by three and 10.02 by two, unsorted payload;
+        subtotals 15.01/15.01/10.00, tax 2.01 with the leftover cent going to
+        the first of the two tied members"""
+        items = [
+            (Decimal('30.00'), [(3, 1), (1, 1), (2, 1)]),
+            (Decimal('10.02'), [(1, 1), (2, 1)]),
+        ]
+        self.assertEqual(
+            itemized_shares(items, Decimal('2.01'), Decimal('0')),
+            {1: Decimal('15.77'), 2: Decimal('15.76'), 3: Decimal('10.50')})
+
+    def test_ratio_item(self):
+        """2:1 weights on 10.01, payload unsorted: the 2-weight member pays 6.67,
+        the leftover cent goes to the larger remainder (the 1-weight member)"""
+        items = [(Decimal('10.01'), [(2, 1), (1, 2)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('0'), Decimal('0')),
+            {1: Decimal('6.67'), 2: Decimal('3.34')})
+
+    def test_weights_as_exact_amounts(self):
+        """weights that sum to the item amount come back verbatim: eating 12.50
+        and 8.00 of a 20.50 dish, payload unsorted"""
+        items = [(Decimal('20.50'), [(2, Decimal('8.00')), (1, Decimal('12.50'))])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('0'), Decimal('0')),
+            {1: Decimal('12.50'), 2: Decimal('8.00')})
+
+    def test_omitted_weight_is_one(self):
+        """a bare (member,) pair behaves like weight 1"""
+        items = [(Decimal('9.99'), [(1,), (2,)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('0'), Decimal('0')),
+            {1: Decimal('5.00'), 2: Decimal('4.99')})
+
+    def test_individual_items(self):
+        """one member eats alone, two share another: equal subtotals split tax evenly"""
+        items = [(Decimal('10.00'), [(1,)]), (Decimal('20.00'), [(2,), (3,)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('3.00'), Decimal('0')),
+            {1: Decimal('11.00'), 2: Decimal('11.00'), 3: Decimal('11.00')})
+
+    def test_item_leftover_cents_by_id(self):
+        """each item splits independently: 0.02 by three gives the two cents
+        to the lowest ids, the third member holds 0.00"""
+        items = [(Decimal('0.02'), [(2,), (3,), (1,)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('0'), Decimal('0')),
+            {1: Decimal('0.01'), 2: Decimal('0.01'), 3: Decimal('0')})
+
+    def test_weight_sort_regression(self):
+        """regression: weights must travel with their ids through the sort --
+        payload (2, 5), (1, 1) must charge member 2 the 5/6 share, not member 1"""
+        items = [(Decimal('10.00'), [(2, 5), (1, 1)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('0'), Decimal('0')),
+            {1: Decimal('1.67'), 2: Decimal('8.33')})
+
+    def test_zero_weight_item_participant(self):
+        """weight 0 on one item: pays nothing for it, keeps the share of the
+        other item, and tax follows the resulting subtotals"""
+        items = [(Decimal('10.00'), [(1, 0), (2, 1)]),
+                 (Decimal('10.00'), [(1,), (2,)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('3.00'), Decimal('0')),
+            {1: Decimal('5.75'), 2: Decimal('17.25')})
+
+    def test_zero_subtotal_member_pays_no_tax(self):
+        """0.01 by three leaves two members at 0.00: as zero weights they
+        get no share of the tax either"""
+        items = [(Decimal('0.01'), [(1,), (2,), (3,)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('1.00'), Decimal('0')),
+            {1: Decimal('1.01'), 2: Decimal('0'), 3: Decimal('0')})
+
+    def test_tax_and_service_dont_compound(self):
+        """service weights are the subtotals, not the tax-adjusted totals:
+        30/10 subtotals get tax 3.00 -> 2.25/0.75, then service 4.00 still
+        splits 3.00/1.00 (compounded it would be 2.98/1.02)"""
+        items = [(Decimal('30.00'), [(1,)]), (Decimal('10.00'), [(2,)])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('3.00'), Decimal('4.00')),
+            {1: Decimal('35.25'), 2: Decimal('11.75')})
+
+    def test_weights_arent_money(self):
+        """weights have no two-decimal rule: 1.00 over 0.0001:0.0003 splits 25/75"""
+        items = [(Decimal('1.00'), [(1, Decimal('0.0001')), (2, Decimal('0.0003'))])]
+        self.assertEqual(
+            itemized_shares(items, Decimal('0'), Decimal('0')),
+            {1: Decimal('0.25'), 2: Decimal('0.75')})
+
+    def test_shares_always_sum_to_receipt_total(self):
+        """property: Σ values == Σ items + tax + service, exactly, and only
+        item participants get keys"""
+        cases = [
+            ([(10.00, [(1, 1), (2, 1)])], '0.00', '0.00'),
+            ([(10.00, [(1, 2), (2, 1)]), (5.55, [(2,), (3, 3)])], '1.23', '0.45'),
+            ([(0.01, [(1,), (2,), (3,)])], '7.77', '7.77'),
+            ([(33.33, [(1, 3)]), (33.33, [(2,)]), (33.34, [(3,), (4,)])], '99.99', '0.01'),
+            ([(999999999999.99, [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)])], '0.01', '0.00'),
+        ]
+        for raw_items, tax, service in cases:
+            with self.subTest(items=raw_items, tax=tax, service=service):
+                items = [(Decimal(str(amount)), participants)
+                         for amount, participants in raw_items]
+                shares = itemized_shares(items, Decimal(tax), Decimal(service))
+                expected = (sum(Decimal(str(a)) for a, _ in raw_items)
+                            + Decimal(tax) + Decimal(service))
+                self.assertEqual(sum(shares.values()), expected)
+                participants = {pair[0] for _, ps in raw_items for pair in ps}
+                self.assertEqual(set(shares), participants)
+
+    def test_validation(self):
+        """no items, an item without/duplicate participants, bad item amounts,
+        tax, service or weights: ValueError each"""
+        with self.assertRaisesMessage(ValueError, "At least one item"):
+            itemized_shares([], Decimal('0'), Decimal('0'))
+        for items, message in [
+                ([(Decimal('10.00'), [])], "at least one participant"),
+                ([(Decimal('10.00'), [(1,), (1, 2)])], "Duplicate participants")]:
+            with self.subTest(items=items), self.assertRaisesMessage(ValueError, message):
+                itemized_shares(items, Decimal('0'), Decimal('0'))
+        for amount in ['0', '-1.00', 'NaN', 'Infinity', '1.005']:
+            with self.subTest(amount=amount), self.assertRaisesMessage(ValueError, "Item amounts"):
+                itemized_shares([(Decimal(amount), [(1,)])], Decimal('0'), Decimal('0'))
+        for tax in ['-1.00', 'NaN', 'Infinity', '1.005']:
+            with self.subTest(tax=tax), self.assertRaisesMessage(ValueError, "Tax"):
+                itemized_shares([(Decimal('1.00'), [(1,)])], Decimal(tax), Decimal('0'))
+        for service in ['-1.00', 'NaN', '1.005']:
+            with self.subTest(service=service), self.assertRaisesMessage(ValueError, "Service"):
+                itemized_shares([(Decimal('1.00'), [(1,)])], Decimal('0'), Decimal(service))
+        # weight rules, enforced inside split_weighted
+        for items, message in [
+                ([(Decimal('10.00'), [(1, -1), (2,)])], "finite and non-negative"),
+                ([(Decimal('10.00'), [(1, 0), (2, 0)])], "sum to a positive number")]:
+            with self.subTest(items=items), self.assertRaisesMessage(ValueError, message):
+                itemized_shares(items, Decimal('0'), Decimal('0'))
 
 
 class GroupExpenseViewTestBase(APITestCase):

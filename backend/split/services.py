@@ -1,7 +1,7 @@
 from collections import defaultdict
 from decimal import Decimal
 from fractions import Fraction
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Tuple
 
 from django.db.models import Q
 from django.db.models.aggregates import Sum
@@ -109,6 +109,68 @@ def split_weighted(amount: Decimal, weights: List[Decimal]) -> List[Decimal]:
         floors[idx] += 1
 
     return [Decimal(c) / 100 for c in floors]
+
+
+def itemized_shares(items: List[Tuple[Decimal, List[Tuple[int, Decimal]]]],
+                    tax: Decimal, service: Decimal) -> Dict[int, Decimal]:
+    """
+    Per-member shares for one itemized expense.
+
+    items is [(amount, [(member_id, weight), ...]), ...]: each entry is
+    one receipt line. weight defaults to 1 when omitted; an item with
+    all-equal weights is an equal split, an individual item is the
+    one-participant case. Each item splits among its participants
+    proportional to weights (via split_weighted), sorted by member id,
+    so leftover cents and ties follow the same rule as everywhere
+    else. tax and service are distributed proportionally to the
+    subtotals, independently of each other.
+
+    Returns {member_id: share} over exactly the item participants,
+    summing exactly to Σ items + tax + service; a member with no items
+    gets no key (and so no GroupExpenseShare row). Raises ValueError on
+    empty items, missing or duplicate participants, item amounts that
+    aren't positive with at most two decimal places, tax/service that
+    aren't non-negative with at most two decimal places, and invalid
+    weights (finite, non-negative, not all zero -- enforced inside
+    split_weighted).
+    """
+    if not items:
+        raise ValueError("At least one item is required.")
+
+    # 1. subtotals
+    subtotals: Dict[int, Decimal] = defaultdict(Decimal)
+    for item_amount, pw_list in items:
+        # is_finite first: NaN raises InvalidOperation on comparison,
+        # Infinity would pass `> 0` and blow up in split_weighted
+        if not item_amount.is_finite() or item_amount <= 0:
+            raise ValueError("Item amounts must be positive numbers.")
+        if item_amount != item_amount.quantize(Decimal('0.01')):
+            raise ValueError("Item amounts must have at most two decimal places.")
+        if len(pw_list) < 1:
+            raise ValueError("Every item needs at least one participant.")
+        if len(pw_list) != len(set(pw[0] for pw in pw_list)):
+            raise ValueError("Duplicate participants in an item.")
+        pairs = sorted(pw_list)
+        shares = split_weighted(item_amount, [Decimal(pw[1]) if len(pw) > 1 else Decimal(1) for pw in pairs])
+        for member_id, share in zip([pw[0] for pw in pairs], shares):
+            subtotals[member_id] += share
+
+    # 2. tax and service, proportional to the subtotals
+    ordered = sorted(subtotals)
+    weights = [subtotals[member_id] for member_id in ordered]
+    extras: Dict[int, Decimal] = defaultdict(Decimal)
+    for component, label in [(tax, "Tax"), (service, "Service")]:
+        if not component.is_finite() or component < 0:
+            raise ValueError(f"{label} must be a finite, non-negative number.")
+        if component != component.quantize(Decimal('0.01')):
+            raise ValueError(f"{label} must have at most two decimal places.")
+        if component > 0:
+            for member_id, share in zip(ordered, split_weighted(component, weights)):
+                extras[member_id] += share
+
+    # 3. subtotal + tax share + service share
+    return {member_id: subtotals[member_id] + extras[member_id]
+            for member_id in ordered}
 
 
 def group_balances(group: ExpenseGroup) -> Dict[int, Dict[str, Decimal]]:
