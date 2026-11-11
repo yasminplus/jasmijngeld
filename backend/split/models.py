@@ -60,6 +60,7 @@ class GroupExpense(models.Model):
     class SplitMode(models.TextChoices):
         EQUAL = 'EQUAL', 'Equal'
         EXACT = 'EXACT', 'Exact'
+        ITEMIZED = 'ITEMIZED', 'Itemized'
 
     group = models.ForeignKey(ExpenseGroup, on_delete=models.PROTECT, related_name="expenses")
     amount = models.DecimalField(max_digits=14, decimal_places=2)
@@ -99,6 +100,30 @@ class GroupExpenseShare(models.Model):
 
     def __str__(self):
         return f'{self.member}: {self.share}'
+
+
+class GroupExpenseItem(models.Model):
+    """
+    one receipt line on an itemized expense:
+    - each item is split equally among its participants (an individual
+      item is just an item with a single participant)
+    - items are never the source of truth for balances; the compute
+      pipeline derives GroupExpenseShare rows from items + tax/service,
+      and shares regenerate on edit like every other mode
+    """
+    expense = models.ForeignKey(GroupExpense, on_delete=models.CASCADE, related_name="items")
+    name = models.TextField(max_length=100)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    participants = models.ManyToManyField(GroupMember, related_name="item_participations")
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(check=Q(amount__gt=0),
+                name='item_amount_positive'),
+        ]
+
+    def __str__(self):
+        return f'{self.name}: {self.amount}'
 
 
 class Settlement(models.Model):
