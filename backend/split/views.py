@@ -8,7 +8,8 @@ from rest_framework.generics import (
 from rest_framework.permissions import IsAuthenticated
 
 from users.permissions import IsEmailVerified
-from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember, Settlement
+from .models import (
+    ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement)
 from .serializers import ExpenseGroupSerializer, GroupExpenseSerializer, SettlementSerializer
 
 
@@ -90,6 +91,18 @@ class GroupExpenseView(GroupURLView):
             GroupExpenseShare(expense=expense, member=member, share=amount)
             for member, amount in pairs)
 
+    def save_items(self, expense, items):
+        """
+        write the GroupExpenseItem rows from a resolved itemized split's
+        'items': validated payload dicts whose participants are already
+        validated member instances. The caller deletes the previous rows
+        first, mirroring how shares regenerate.
+        """
+        for item in items:
+            row = GroupExpenseItem.objects.create(
+                expense=expense, name=item['name'], amount=item['amount'])
+            row.participants.set(p['member'] for p in item['participants'])
+
 
 class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
     filter_backends = [filters.OrderingFilter]
@@ -114,6 +127,8 @@ class GroupExpenseListCreateView(GroupExpenseView, ListCreateAPIView):
         expense = serializer.save(group=group, logged_by=self.request.user,
                                   split_mode=split['mode'])
         self.generate_shares(expense, split['pairs'])
+        if 'items' in split:
+            self.save_items(expense, split['items'])
 
 
 class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestroyAPIView):
@@ -145,6 +160,11 @@ class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestr
             expense = serializer.save(split_mode=split['mode'])
             expense.shares.all().delete()
             self.generate_shares(expense, split['pairs'])
+            # items regenerate like shares: a split without 'items'
+            # (e.g. a mode switch away from ITEMIZED) drops the receipt
+            expense.items.all().delete()
+            if 'items' in split:
+                self.save_items(expense, split['items'])
         else:
             serializer.save()
 
@@ -152,8 +172,8 @@ class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestr
         """
         soft delete:
         set deleted_at (timezone.now()), keep the row and its shares.
-        Everything downstream already filters on deleted_at
-        (list view, group_balances, who_owes_whom). 
+        The list view, group_balances and who_owes_whom already 
+        filter on deleted_at.
         Leaving the shares in place keeps the delete reversible. 
         Return 204 like a normal destroy.
         """

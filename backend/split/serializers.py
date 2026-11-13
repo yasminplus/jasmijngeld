@@ -3,8 +3,8 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from expenses.models import ExpenseCategory
-from split.services import split_equal
 from .models import ExpenseGroup, GroupExpense, GroupMember, Settlement
+from .services import itemized_shares, split_equal
 
 
 class GroupMemberSerializer(serializers.ModelSerializer):
@@ -47,32 +47,62 @@ class ExactShareSerializer(serializers.Serializer):
         min_value=Decimal('0.01'), max_digits=14, decimal_places=2)
 
 
+class ItemParticipantSerializer(serializers.Serializer):
+    member = GroupMemberField()
+    weight = serializers.DecimalField(
+        max_digits=12, decimal_places=6, required=False, default=Decimal(1))
+
+    def validate_weight(self, value):
+        if value <= 0:
+            raise serializers.ValidationError("weight must be positive")
+        return value
+
+class ItemSerializer(serializers.Serializer):
+    """
+    one item in an itemized split: { 
+        "name": "Nasi goreng", 
+        "amount": "37.50", 
+        "participants": [{"member": 7, "weight": 1}]
+    }
+    """
+    name = serializers.CharField(max_length=100)
+    amount = serializers.DecimalField(
+        min_value=Decimal('0.01'), max_digits=14, decimal_places=2)
+    participants = ItemParticipantSerializer(many=True, allow_empty=False)
+
+    def validate(self, attrs):
+        if len(attrs['participants']) != len(set(p['member'] for p in attrs['participants'])):
+            raise serializers.ValidationError("duplicate members in item participants")
+        return attrs
+
 class SplitSerializer(serializers.Serializer):
     """
     the write-only split payload of a group expense:
 
         {"mode": "EQUAL", "participants": [7, 8, 9]}
         {"mode": "EXACT", "shares": [{"member": 7, "amount": "37.50"}, ...]}
+        {"mode": "ITEMIZED", 
+            "items": [{"name": "Nasi goreng", "amount": "37.50", 
+                "participants": [{"member": 7, "weight": 2}] }, ...], 
+            "tax": "3.75", "service": "1.50"}
 
-    Contract:
-    - mode is required whenever split is sent
-    - equal requires participants and rejects shares; exact requires
-      shares and rejects participants
-    - no empty lists, no duplicate members (in either shape)
-    - members are GroupMemberFields: active members of the group in the
-      serializer context, which DRF passes down to nested serializers
-    - the Σ == amount check lives in the parent serializer, as the amount field
-      sits on the parent
+    tax and service are itemized-only and optional (default 0); each
+    mode rejects the other modes' fields.
     """
     mode = serializers.ChoiceField(choices=GroupExpense.SplitMode.choices)
     participants = GroupMemberField(many=True, allow_empty=False, required=False)
     shares = ExactShareSerializer(many=True, allow_empty=False, required=False)
+    items = ItemSerializer(many=True, allow_empty=False, required=False)
+    tax = serializers.DecimalField(min_value=Decimal('0.00'), max_digits=14, decimal_places=2, required=False)
+    service = serializers.DecimalField(min_value=Decimal('0.00'), max_digits=14, decimal_places=2, required=False)
 
     def validate(self, attrs):
         """mode/field pairing and duplicate checks, per the contract above"""
         if attrs['mode'] == GroupExpense.SplitMode.EQUAL:
             if 'shares' in attrs:
                 raise serializers.ValidationError("equal mode rejects shares")
+            if 'items' in attrs or 'tax' in attrs or 'service' in attrs:
+                raise serializers.ValidationError("equal mode rejects items, tax, and service")
             if 'participants' not in attrs:
                 raise serializers.ValidationError("equal mode requires participants")
             
@@ -82,11 +112,21 @@ class SplitSerializer(serializers.Serializer):
         elif attrs['mode'] == GroupExpense.SplitMode.EXACT:
             if 'participants' in attrs:
                 raise serializers.ValidationError("exact mode rejects participants")
+            if 'items' in attrs or 'tax' in attrs or 'service' in attrs:
+                raise serializers.ValidationError("exact mode rejects items, tax, and service")
             if 'shares' not in attrs:
                 raise serializers.ValidationError("exact mode requires shares")
 
             if len(attrs['shares']) != len(set(s['member'] for s in attrs['shares'])):
                 raise serializers.ValidationError("duplicate members in shares")
+
+        elif attrs['mode'] == GroupExpense.SplitMode.ITEMIZED:
+            if 'shares' in attrs:
+                raise serializers.ValidationError("itemized mode rejects shares")
+            if 'participants' in attrs:
+                raise serializers.ValidationError("itemized mode rejects participants")
+            if 'items' not in attrs:
+                raise serializers.ValidationError("itemized mode requires items")
         
         return attrs
 
@@ -121,13 +161,19 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
         - exact: Σ shares == amount to the cent, where amount comes from
           attrs, or from the instance when PATCH omits it — off by a cent
           is a 400
-        - a PATCH that changes amount without a split on an EXACT expense
-          is a 400: the exact shares can't be trusted to still sum
+        - itemized: Σ items + tax + service == amount, same 400 (the
+          resolved pairs sum to exactly that receipt total)
+        - a PATCH that changes amount without a split on an EXACT or
+          ITEMIZED expense is a 400: the stored split can't be trusted
+          to still sum
         - last, normalize: attrs['split'] is replaced by
               {'mode': ..., 'pairs': [(member, amount), ...]}
           resolved so the view never branches on mode:
             equal -> members sorted by id, shares from split_equal
             exact -> the given shares, as-is
+            itemized -> itemized_shares over the items; the validated
+              items ride along as 'items' for the view to persist as
+              GroupExpenseItem rows (weights are transient, never stored)
           on PATCH, if amount changes on an EQUAL expense and split is omitted, 
           the current members are re-split by the new amount;
           on PATCH that sends neither amount nor split, the current split 
@@ -149,9 +195,11 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
 
         if self.instance and 'amount' in attrs and attrs['amount'] != self.instance.amount \
                 and 'split' not in attrs\
-                and self.instance.split_mode == GroupExpense.SplitMode.EXACT:
+                and self.instance.split_mode in (GroupExpense.SplitMode.EXACT,
+                                                 GroupExpense.SplitMode.ITEMIZED):
             raise serializers.ValidationError(
-                "amount can only change together with its split on an exact expense")
+                "amount can only change together with its split on an "
+                "exact or itemized expense")
 
         if 'split' in attrs:
             split = attrs.pop('split')
@@ -163,6 +211,31 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
             elif mode == GroupExpense.SplitMode.EXACT:
                 pairs = [(s['member'], s['amount']) for s in split['shares']]
                 attrs['split'] = {'mode': mode, 'pairs': pairs}
+            elif mode == GroupExpense.SplitMode.ITEMIZED:
+                # itemized_shares works on member ids: convert the validated
+                # payload to [(amount, [(member_id, weight), ...]), ...],
+                # then map the ids in the result back to instances for
+                # the pairs contract. .get, not [:]: on a partial PATCH
+                # omitted fields raise SkipField, so defaults never land
+                # in validated_data
+                members_by_id = {p['member'].id: p['member']
+                                 for item in split['items']
+                                 for p in item['participants']}
+                shares = itemized_shares(
+                    [(item['amount'],
+                      [(p['member'].id, p.get('weight', Decimal(1))) for p in item['participants']])
+                     for item in split['items']],
+                    split.get('tax', Decimal('0')),
+                    split.get('service', Decimal('0')))
+                total = sum(shares.values())
+                if total != amount:
+                    raise serializers.ValidationError(
+                        f"sum of shares {total} != amount {amount}")
+                attrs['split'] = {'mode': mode,
+                                  'pairs': [(members_by_id[member_id], share)
+                                            for member_id, share in shares.items()],
+                                  'items': split['items']}
+            
         elif 'amount' in attrs and self.instance and attrs['amount'] != self.instance.amount \
             and self.instance.split_mode == GroupExpense.SplitMode.EQUAL:
             # PATCH: amount changed, split omitted, EQUAL: re-split the current members
@@ -174,6 +247,7 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
             attrs['split'] = {
                 'mode': GroupExpense.SplitMode.EQUAL, 
                 'pairs': list(zip(members, shares))}
+            
 
         return attrs
 
