@@ -15,7 +15,7 @@ from rest_framework.test import APIClient, APITestCase
 from users.tests import ForceVerifyEmailAPIClient
 
 from expenses.models import ExpenseCategory
-from .models import ExpenseGroup, GroupExpense, GroupExpenseShare, GroupMember, Settlement
+from .models import ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement
 from .services import Transfer, group_balances, itemized_shares, split_equal, split_weighted, who_owes_whom
 
 
@@ -1793,7 +1793,7 @@ class GroupExpenseExactSplitTest(GroupExpenseViewTestBase):
     # integration
 
     def test_balances_with_exact_split(self):
-        """downstream is mode-blind: balances come out of the shares either way"""
+        """balances work the same for every mode: they come out of the shares either way"""
         self.post_exact()
         self.assertEqual(group_balances(self.group), {
             self.m_user.id: {'EUR': Decimal('22.50')},  # paid 60.00, owes 37.50
@@ -1801,18 +1801,317 @@ class GroupExpenseExactSplitTest(GroupExpenseViewTestBase):
             self.m_ghost.id: {}})
 
     def test_shares_always_sum_to_amount_contract(self):
-        """the one promise every mode must keep: Σ shares == amount, in both modes"""
+        """the one promise every mode must keep: Σ shares == amount, in every mode"""
         for mode, body in [
                 ("EQUAL", {"mode": "EQUAL", "participants": [self.m_user.id, self.m_friend.id]}),
                 ("EXACT", {"mode": "EXACT", "shares": [
                     {"member": self.m_user.id, "amount": "41.00"},
-                    {"member": self.m_friend.id, "amount": "49.00"}]})]:
+                    {"member": self.m_friend.id, "amount": "49.00"}]}),
+                ("ITEMIZED", {"mode": "ITEMIZED", "items": [
+                    {"name": "Main", "amount": "50.00",
+                     "participants": [{"member": self.m_user.id, "weight": "2"},
+                                      {"member": self.m_friend.id}]},
+                    {"name": "Desert", "amount": "40.00",
+                     "participants": [{"member": self.m_friend.id}]}]})]:
             with self.subTest(mode=mode):
                 response = self.client.post(self.url, self.exact_payload(
                     amount="90.00", split=body), format='json')
                 self.assertEqual(response.status_code, 201)
                 expense = GroupExpense.objects.get(split_mode=mode)
                 self.assertEqual(sum(s.share for s in expense.shares.all()), expense.amount)
+
+
+class GroupExpenseItemizedSplitTest(GroupExpenseViewTestBase):
+    """itemized split mode through the API: an IDR restaurant receipt,
+    menu prices in thousands, service 5% and tax 11% on top"""
+
+    def itemized_payload(self, **overrides):
+        data = {
+            "amount": "104400.00",
+            "currency": "IDR",
+            "date": "2026-10-20",
+            "description": "Dinner",
+            "payer": self.m_user.id,
+            "split": {"mode": "ITEMIZED", "items": [
+                {"name": "Nasi goreng", "amount": "60000.00",
+                 "participants": [{"member": self.m_user.id, "weight": "2"},
+                                  {"member": self.m_ghost.id}]},
+                {"name": "Sate ayam", "amount": "30000.00",
+                 "participants": [{"member": self.m_user.id, "weight": "2"},
+                                  {"member": self.m_friend.id, "weight": "1"}]},
+            ], "tax": "9900.00", "service": "4500.00"},
+        }
+        data.update(overrides)
+        return data
+
+    def post_itemized(self, **overrides):
+        return self.client.post(self.url, self.itemized_payload(**overrides), format='json')
+
+    def detail_url(self, expense):
+        return reverse('split:expense-retrieveupdatedelete',
+                       kwargs={'group_id': self.group.id, 'id': expense.id})
+
+    def make_itemized_expense(self):
+        """an ITEMIZED expense straight into the ORM, matching itemized_payload's
+        math: subtotals 60000/10000/20000, service 5% and tax 11% on top"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=self.m_user, logged_by=self.user,
+            amount=Decimal('104400.00'), currency="IDR",
+            date=date(2026, 10, 20), description="Dinner",
+            split_mode=GroupExpense.SplitMode.ITEMIZED)
+        GroupExpenseShare.objects.create(expense=expense, member=self.m_user, share=Decimal('69600'))
+        GroupExpenseShare.objects.create(expense=expense, member=self.m_friend, share=Decimal('11600'))
+        GroupExpenseShare.objects.create(expense=expense, member=self.m_ghost, share=Decimal('23200'))
+        nasi = GroupExpenseItem.objects.create(
+            expense=expense, name="Nasi goreng", amount=Decimal('60000'))
+        nasi.participants.set([self.m_user, self.m_ghost])
+        sate = GroupExpenseItem.objects.create(
+            expense=expense, name="Sate ayam", amount=Decimal('30000'))
+        sate.participants.set([self.m_user, self.m_friend])
+        return expense
+
+    # create
+
+    def test_create_itemized_expense(self):
+        """201: shares from the receipt math, items and their participants stored,
+        split_mode ITEMIZED in db and response; an omitted weight defaults to 1"""
+        response = self.post_itemized()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['split_mode'], "ITEMIZED")
+        self.assertEqual(response.data['currency'], "IDR")
+        expense = GroupExpense.objects.get()
+        self.assertEqual(expense.split_mode, GroupExpense.SplitMode.ITEMIZED)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('69600'),   # 60000 + 3000 service + 6600 tax
+            self.m_friend.id: Decimal('11600'), # 10000 + 500 + 1100
+            self.m_ghost.id: Decimal('23200')}) # 20000 + 1000 + 2200
+        items = {i.name: i for i in GroupExpenseItem.objects.all()}
+        self.assertEqual({name: i.amount for name, i in items.items()},
+                         {"Nasi goreng": Decimal('60000'), "Sate ayam": Decimal('30000')})
+        self.assertEqual(set(items["Nasi goreng"].participants.all()),
+                         {self.m_user, self.m_ghost})
+        self.assertEqual(set(items["Sate ayam"].participants.all()),
+                         {self.m_user, self.m_friend})
+
+    def test_create_without_tax_and_service(self):
+        """tax/service omitted entirely: the items must sum to the amount on their own"""
+        response = self.post_itemized(amount="84000.00", split={"mode": "ITEMIZED", "items": [
+            {"name": "Nasi goreng", "amount": "60000.00",
+             "participants": [{"member": self.m_user.id, "weight": "2"},
+                              {"member": self.m_ghost.id}]},
+            {"name": "Es teh", "amount": "24000.00",
+             "participants": [{"member": self.m_friend.id}]}]})
+        self.assertEqual(response.status_code, 201)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('40000'),
+            self.m_friend.id: Decimal('24000'),
+            self.m_ghost.id: Decimal('20000')})
+
+    def test_rounding_reaches_the_endpoint(self):
+        """a receipt that doesn't divide evenly: 10.000 across three members,
+        the leftover cent to the lowest id; shares still sum to the amount"""
+        response = self.post_itemized(amount="10000", split={"mode": "ITEMIZED", "items": [
+            {"name": "Kerupuk", "amount": "10000",
+             "participants": [{"member": self.m_user.id},
+                              {"member": self.m_friend.id},
+                              {"member": self.m_ghost.id}]}]})
+        self.assertEqual(response.status_code, 201)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('3333.34'),
+            self.m_friend.id: Decimal('3333.33'),
+            self.m_ghost.id: Decimal('3333.33')})
+
+    # validation
+
+    def test_receipt_total_mismatch_rejected(self):
+        """amount off by a rupiah from items + tax + service: 400, nothing created"""
+        response = self.post_itemized(amount="104399.99")
+        self.assertEqual(response.status_code, 400)
+        self.assert_nothing_created()
+        self.assertEqual(GroupExpenseItem.objects.count(), 0)
+
+    def test_item_without_participants_rejected(self):
+        response = self.post_itemized(split={"mode": "ITEMIZED", "items": [
+            {"name": "Nasi goreng", "amount": "104400.00", "participants": []}]})
+        self.assertEqual(response.status_code, 400)
+        self.assert_nothing_created()
+
+    def test_negative_weight_rejected(self):
+        """a negative weight is a 400 at the serializer, not a 500 in services"""
+        response = self.post_itemized(split={"mode": "ITEMIZED", "items": [
+            {"name": "Nasi goreng", "amount": "104400.00",
+             "participants": [{"member": self.m_user.id, "weight": "-1"}]}]})
+        self.assertEqual(response.status_code, 400)
+        self.assert_nothing_created()
+
+    def test_mode_field_pairing_enforced(self):
+        """itemized rejects shares and participants, requires items;
+        equal also rejects tax and service"""
+        for split in [
+                {"mode": "ITEMIZED", "participants": [self.m_user.id]},
+                {"mode": "ITEMIZED", "shares": [
+                    {"member": self.m_user.id, "amount": "104400.00"}]},
+                {"mode": "ITEMIZED"},
+                {"mode": "EQUAL", "participants": [self.m_user.id], "tax": "1.00"}]:
+            with self.subTest(split=split):
+                response = self.post_itemized(split=split)
+                self.assertEqual(response.status_code, 400)
+                self.assert_nothing_created()
+
+    def test_duplicate_member_in_item_participants_rejected(self):
+        response = self.post_itemized(split={"mode": "ITEMIZED", "items": [
+            {"name": "Nasi goreng", "amount": "104400.00",
+             "participants": [{"member": self.m_user.id}, {"member": self.m_user.id}]}]})
+        self.assertEqual(response.status_code, 400)
+        self.assert_nothing_created()
+
+    def test_item_field_validation(self):
+        """bad item amounts, names, weights and tax: the generic field machinery,
+        same shape as the exact class's share-amount tests"""
+        good_item = {"name": "Nasi goreng", "amount": "104400.00",
+                     "participants": [{"member": self.m_user.id}]}
+        cases = [
+            ("item amount zero", [{"name": "Nasi goreng", "amount": "0",
+                                   "participants": [{"member": self.m_user.id}]}], {}),
+            ("item amount negative", [dict(good_item, amount="-5.00")], {}),
+            ("item amount three decimals", [dict(good_item, amount="104400.001")], {}),
+            ("item name missing", [{"amount": "104400.00",
+                                    "participants": [{"member": self.m_user.id}]}], {}),
+            ("item name blank", [dict(good_item, name="")], {}),
+            ("item name too long", [dict(good_item, name="nasi" * 40)], {}),
+            ("weight zero", [{"name": "Nasi goreng", "amount": "104400.00",
+                              "participants": [{"member": self.m_user.id, "weight": "0"}]}], {}),
+            ("tax negative", [good_item], {"tax": "-1.00"}),
+        ]
+        for label, items, split_extra in cases:
+            with self.subTest(case=label):
+                response = self.post_itemized(
+                    split={"mode": "ITEMIZED", "items": items, **split_extra})
+                self.assertEqual(response.status_code, 400)
+                self.assert_nothing_created()
+
+    # edit
+
+    def test_edit_regenerates_items_and_shares(self):
+        """a new itemized split replaces the rows from scratch: no orphans"""
+        expense = self.make_itemized_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "ITEMIZED", "items": [
+                {"name": "Es kopi", "amount": "104400.00", "participants": [
+                    {"member": self.m_user.id}, {"member": self.m_friend.id},
+                    {"member": self.m_ghost.id}]}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        items = GroupExpenseItem.objects.all()
+        self.assertEqual([i.name for i in items], ["Es kopi"])
+        self.assertEqual(set(items[0].participants.all()),
+                         {self.m_user, self.m_friend, self.m_ghost})
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('34800'),
+            self.m_friend.id: Decimal('34800'),
+            self.m_ghost.id: Decimal('34800')})
+
+    def test_switch_itemized_to_equal_drops_items(self):
+        """switching modes away from ITEMIZED drops the receipt:
+        items regenerate exactly like shares do"""
+        expense = self.make_itemized_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "EQUAL", "participants": [
+                self.m_user.id, self.m_friend.id, self.m_ghost.id]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['split_mode'], "EQUAL")
+        self.assertEqual(GroupExpenseItem.objects.count(), 0)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('34800'),
+            self.m_friend.id: Decimal('34800'),
+            self.m_ghost.id: Decimal('34800')})
+
+    def test_switch_equal_to_itemized(self):
+        self.post()  # the base payload: 90.00 EUR split equally three ways
+        expense = GroupExpense.objects.get()
+        response = self.client.patch(self.detail_url(expense), {
+            "split": {"mode": "ITEMIZED", "items": [
+                {"name": "Everything", "amount": "90.00", "participants": [
+                    {"member": self.m_user.id}, {"member": self.m_friend.id}]}]}},
+            format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['split_mode'], "ITEMIZED")
+        self.assertEqual(GroupExpenseItem.objects.count(), 1)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('45.00'),
+            self.m_friend.id: Decimal('45.00')})
+
+    def test_amount_only_patch_rejected(self):
+        """amount can't change without its split on an itemized expense"""
+        expense = self.make_itemized_expense()
+        response = self.client.patch(self.detail_url(expense),
+                                     {"amount": "110000.00"}, format='json')
+        self.assertEqual(response.status_code, 400)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('104400.00'))
+        self.assertEqual(GroupExpenseItem.objects.count(), 2)  # rows untouched
+
+    def test_edit_with_new_itemized_split_and_amount(self):
+        """the allowed branch of the amount rule: amount and split change together"""
+        expense = self.make_itemized_expense()
+        response = self.client.patch(self.detail_url(expense), {
+            "amount": "145200.00",
+            "split": {"mode": "ITEMIZED", "items": [
+                {"name": "Nasi goreng", "amount": "87000.00",
+                 "participants": [{"member": self.m_user.id, "weight": "2"},
+                                  {"member": self.m_ghost.id}]},
+                {"name": "Ikan bakar", "amount": "58200.00",
+                 "participants": [{"member": self.m_friend.id}]}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        expense.refresh_from_db()
+        self.assertEqual(expense.amount, Decimal('145200.00'))
+        self.assertEqual([i.name for i in GroupExpenseItem.objects.all()],
+                         ["Nasi goreng", "Ikan bakar"])
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {
+            self.m_user.id: Decimal('58000'),
+            self.m_ghost.id: Decimal('29000'),
+            self.m_friend.id: Decimal('58200')})
+
+    def test_noop_patch_preserves_the_receipt(self):
+        """a PATCH without amount or split keeps the rows: items are only
+        deleted when a split is present"""
+        expense = self.make_itemized_expense()
+        response = self.client.patch(self.detail_url(expense),
+                                     {"description": "Lunch"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        expense.refresh_from_db()
+        self.assertEqual(expense.description, "Lunch")
+        self.assertEqual(GroupExpenseItem.objects.count(), 2)
+        self.assertEqual(GroupExpenseShare.objects.count(), 3)
+
+    # delete
+
+    def test_delete_itemized_expense_is_soft(self):
+        """DELETE -> 204: the row, its shares and its receipt survive"""
+        expense = self.make_itemized_expense()
+        response = self.client.delete(self.detail_url(expense))
+        self.assertEqual(response.status_code, 204)
+        expense.refresh_from_db()
+        self.assertIsNotNone(expense.deleted_at)
+        self.assertEqual(GroupExpenseItem.objects.count(), 2)
+        self.assertEqual(GroupExpenseShare.objects.count(), 3)
+
+    # integration
+
+    def test_balances_with_itemized_split(self):
+        """balances work the same for every mode: they come out of the shares either way;
+        an IDR expense in the EUR group keeps its own currency bucket"""
+        self.post_itemized()
+        self.assertEqual(group_balances(self.group), {
+            self.m_user.id: {'IDR': Decimal('34800')},   # paid 104400, owes 69600
+            self.m_friend.id: {'IDR': Decimal('-11600')},
+            self.m_ghost.id: {'IDR': Decimal('-23200')}})
 
 
 class SettlementTest(GroupExpenseViewTestBase):
