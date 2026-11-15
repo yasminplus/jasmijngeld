@@ -281,3 +281,33 @@ class SettlementSerializer(serializers.ModelSerializer):
         if attrs.get('from_member') == attrs.get('to_member'):
             raise serializers.ValidationError("from_member and to_member must differ.")
         return attrs
+
+
+class GhostMemberCreateSerializer(serializers.ModelSerializer):
+    """
+    create-input for a ghost member: {"display_name": "Mom"}.
+    display_name is the only writable field; group comes from the URL
+    and user stays null. The response is GroupMemberSerializer's shape
+    (to_representation), so a created member reads like any other member.
+    Raises 400 on a blank or per-group duplicate display name.
+    """
+    display_name = serializers.CharField(max_length=100)
+
+    class Meta:
+        model = GroupMember
+        fields = ['display_name']
+
+    def validate_display_name(self, value):
+        # same rule as the DB's unique_group_ghost_display_name constraint,
+        # but as a clean 400 instead of an IntegrityError 500. Per group,
+        # ghosts only: the same name in another group, or on a real member,
+        # is not a collision.
+        if GroupMember.objects.filter(
+                group=self.context['group'],
+                user__isnull=True, display_name=value).exists():
+            raise serializers.ValidationError(
+                "a ghost with this display name already exists in this group")
+        return value
+
+    def to_representation(self, instance):
+        return GroupMemberSerializer(instance, context=self.context).data

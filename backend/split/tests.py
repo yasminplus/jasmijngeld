@@ -2459,3 +2459,176 @@ class SettlementTest(GroupExpenseViewTestBase):
             self.m_user.id: {'EUR': Decimal('-2.00')},
             self.m_friend.id: {},
             self.m_ghost.id: {'EUR': Decimal('2.00')}})
+
+
+class GhostMemberCreateTest(GroupExpenseViewTestBase):
+    """create a ghost member (user null) through the API"""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse('split:ghost-member-create', kwargs={'group_id': self.group.id})
+
+    def payload(self, **overrides):
+        data = {"display_name": "Dad"}
+        data.update(overrides)
+        return data
+
+    def test_create_ghost_member(self):
+        """201; row saved with user null and status ACTIVE; response is the
+        read serializer's shape, so it matches members in the group payload"""
+        response = self.client.post(self.url, self.payload(), format='json')
+        self.assertEqual(response.status_code, 201)
+        member = GroupMember.objects.get(display_name="Dad")
+        self.assertEqual(member.group, self.group)
+        self.assertIsNone(member.user)
+        self.assertEqual(member.status, GroupMember.Status.ACTIVE)
+        self.assertEqual(set(response.data.keys()),
+                         {'id', 'user', 'name', 'display_name', 'is_ghost',
+                          'status', 'joined_at', 'left_at'})
+        self.assertEqual(response.data['id'], member.id)
+        self.assertIsNone(response.data['user'])
+        self.assertTrue(response.data['is_ghost'])
+        self.assertEqual(response.data['name'], "Dad")
+
+    def test_created_ghost_is_immediately_usable_in_the_ledger(self):
+        """the step 9 end-to-end: ghost created via API, then payer and
+        participant on an expense in the same shape the UI would do it"""
+        ghost_id = self.client.post(self.url, self.payload(), format='json').data['id']
+        expense_url = reverse('split:expense-listcreate',
+                              kwargs={'group_id': self.group.id})
+        response = self.client.post(expense_url,
+            {"amount": "90.00", "date": "2026-11-14", "description": "Dinner",
+             "payer": ghost_id,
+             "split": {"mode": "EQUAL", "participants": [self.m_user.id, ghost_id]}},
+            format='json')
+        self.assertEqual(response.status_code, 201)
+        shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
+        self.assertEqual(shares, {self.m_user.id: Decimal('45.00'),
+                                  ghost_id: Decimal('45.00')})
+
+    def test_blank_display_name_rejected(self):
+        """blank after trimming is a 400, no row created"""
+        self.assertEqual(self.client.post(
+            self.url, self.payload(display_name=""), format='json').status_code, 400)
+        self.assertEqual(self.client.post(
+            self.url, self.payload(display_name="   "), format='json').status_code, 400)
+        self.assertEqual(self.group.members.count(), 3)
+
+    def test_duplicate_ghost_name_in_group_rejected(self):
+        """m_ghost is already "Mom": clean 400, not an IntegrityError 500"""
+        response = self.client.post(self.url, self.payload(display_name="Mom"), format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('display_name', response.data)
+        self.assertEqual(self.group.members.count(), 3)
+
+    def test_same_name_in_other_group_allowed(self):
+        """uniqueness is per group, like the DB constraint"""
+        self.client.force_authenticate(user=self.outsider)
+        other_url = reverse('split:ghost-member-create',
+                            kwargs={'group_id': self.other_group.id})
+        response = self.client.post(other_url, {"display_name": "Mom"}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(GroupMember.objects.filter(
+            group=self.other_group, display_name="Mom").exists())
+
+    def test_extra_fields_are_ignored(self):
+        """display_name is the only writable field: user, status, left_at and
+        group in the body change nothing"""
+        response = self.client.post(self.url, self.payload(
+            user=self.friend.id, status="LEFT", left_at="2026-11-01T00:00:00Z",
+            group=self.other_group.id), format='json')
+        self.assertEqual(response.status_code, 201)
+        member = GroupMember.objects.get(display_name="Dad")
+        self.assertIsNone(member.user)
+        self.assertEqual(member.status, GroupMember.Status.ACTIVE)
+        self.assertIsNone(member.left_at)
+        self.assertEqual(member.group, self.group)
+
+    def test_non_member_gets_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.post(self.url, self.payload(), format='json').status_code, 404)
+        self.assertEqual(self.group.members.count(), 3)
+
+    def test_member_who_left_gets_404(self):
+        self.m_user.status = GroupMember.Status.LEFT
+        self.m_user.save()
+        self.assertEqual(self.client.post(self.url, self.payload(), format='json').status_code, 404)
+        self.assertEqual(self.group.members.count(), 3)
+
+    def test_unauthenticated_rejected(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.post(self.url, self.payload(), format='json').status_code, 401)
+
+    def test_unverified_email_rejected(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.friend.is_verified = False
+        self.friend.save()
+        client.force_authenticate(user=self.friend)
+        self.assertEqual(
+            client.post(self.url, self.payload(), format='json').status_code, 403)
+        self.assertEqual(self.group.members.count(), 3)
+
+
+class GhostWriteAccessTest(APITestCase):
+    """
+    step 9's explicit write rule: every write endpoint requires a
+    logged-in User who is an active *real* GroupMember. get_group
+    matches on members__user, and a ghost row has user=null, so a
+    group whose members are all ghosts grants nothing on any write
+    endpoint, no matter who asks. This is the anchor step 10's ghost
+    view tokens must never bypass.
+    """
+    client_class = ForceVerifyEmailAPIClient
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = make_user("dewi@gmail.com", "Dewi")
+        # a group whose only member rows are ghosts — no real member exists
+        cls.group = ExpenseGroup.objects.create(name="Trip", currency="EUR", created_by=cls.user)
+        cls.m_ghost = GroupMember.objects.create(group=cls.group, display_name="Mom")
+        cls.m_ghost2 = GroupMember.objects.create(group=cls.group, display_name="Dad")
+        # ledger rows referencing the ghosts, all valid, proving they grant nothing
+        cls.expense = GroupExpense.objects.create(
+            group=cls.group, payer=cls.m_ghost, logged_by=cls.user,
+            amount=Decimal('90.00'), date=date(2026, 10, 20), description="Dinner")
+        GroupExpenseShare.objects.create(expense=cls.expense, member=cls.m_ghost,
+                                         share=Decimal('90.00'))
+
+        cls.expense_list_url = reverse('split:expense-listcreate',
+                                       kwargs={'group_id': cls.group.id})
+        cls.expense_detail_url = reverse('split:expense-retrieveupdatedelete',
+                                         kwargs={'group_id': cls.group.id, 'id': cls.expense.id})
+        cls.settlement_url = reverse('split:settlement-listcreate',
+                                     kwargs={'group_id': cls.group.id})
+        cls.member_url = reverse('split:ghost-member-create',
+                                 kwargs={'group_id': cls.group.id})
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.user)
+
+    def test_expense_writes_404(self):
+        """create, edit and delete all 404; the stored expense is untouched"""
+        create = self.client.post(self.expense_list_url, {
+            "amount": "10.00", "date": "2026-11-14", "description": "Nope",
+            "payer": self.m_ghost.id,
+            "split": {"mode": "EQUAL", "participants": [self.m_ghost.id]}}, format='json')
+        self.assertEqual(create.status_code, 404)
+        patch = self.client.patch(self.expense_detail_url,
+                                  {"description": "Nope"}, format='json')
+        self.assertEqual(patch.status_code, 404)
+        self.assertEqual(self.client.delete(self.expense_detail_url).status_code, 404)
+        self.assertEqual(GroupExpense.objects.count(), 1)
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.description, "Dinner")
+        self.assertIsNone(self.expense.deleted_at)
+
+    def test_settlement_and_member_create_404(self):
+        """fully valid payloads, so the 404 can only come from the access rule"""
+        settlement = self.client.post(self.settlement_url, {
+            "amount": "30.00", "date": "2026-11-14",
+            "from_member": self.m_ghost.id, "to_member": self.m_ghost2.id}, format='json')
+        self.assertEqual(settlement.status_code, 404)
+        member = self.client.post(self.member_url, {"display_name": "Sis"}, format='json')
+        self.assertEqual(member.status_code, 404)
+        self.assertEqual(Settlement.objects.count(), 0)
+        self.assertEqual(self.group.members.count(), 2)

@@ -1,16 +1,16 @@
-from django.utils import timezone
-
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import filters
 from rest_framework.generics import (
-    GenericAPIView, ListCreateAPIView, RetrieveAPIView, RetrieveUpdateDestroyAPIView, get_object_or_404
-)
+    CreateAPIView, GenericAPIView, ListCreateAPIView, RetrieveAPIView,
+    RetrieveUpdateDestroyAPIView, get_object_or_404)
 from rest_framework.permissions import IsAuthenticated
 
 from users.permissions import IsEmailVerified
 from .models import (
     ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement)
-from .serializers import ExpenseGroupSerializer, GroupExpenseSerializer, SettlementSerializer
+from .serializers import (
+    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, SettlementSerializer)
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -55,7 +55,11 @@ class GroupURLView(GenericAPIView):
         returns the group from the group_id URL kwarg,
         and raises a 404 if the user isn't an active member
         """
-        # same visibility rule as ExpenseGroupView: active member, else 404
+        # same visibility rule as ExpenseGroupView: active member, else 404.
+        # The match is on members__user, so a ghost row (user=null) can never
+        # satisfy it — every write needs a logged-in User who is an active
+        # *real* member, whatever the member rows look like. GhostWriteAccess
+        # tests pin this; step 10's ghost view tokens must never reach a write.
         return get_object_or_404(
             ExpenseGroup.objects.filter(
                 members__user=self.request.user,
@@ -204,3 +208,20 @@ class SettlementListCreateView(GroupURLView, ListCreateAPIView):
         serializer.save(
             group=group, logged_by=self.request.user,
             currency=serializer.validated_data.get('currency') or group.currency)
+
+
+class GhostMemberCreateView(GroupURLView, CreateAPIView):
+    """
+    add a ghost member to the group: {"display_name": "Mom"}.
+    display-name-only input; user stays null and the group comes from
+    the URL, never the payload. Access is the shared visibility rule —
+    logged-in, verified, active real member, else 404 — which a ghost
+    row can never satisfy, since get_group matches on members__user.
+    Raises 400 on a blank or per-group duplicate display name.
+    """
+    serializer_class = GhostMemberCreateSerializer
+
+    def perform_create(self, serializer):
+        # user=None is explicit defense: ghosts are the only thing
+        # this endpoint can ever create
+        serializer.save(group=self.get_group(), user=None)
