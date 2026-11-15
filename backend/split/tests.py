@@ -5,8 +5,9 @@ from fractions import Fraction
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.exceptions import APIException
@@ -646,7 +647,7 @@ class GroupExpenseCreateTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['group'], self.group.id)
         self.assertEqual(response.data['split_mode'], "EQUAL")
         self.assertEqual(response.data['amount'], '90.00')
@@ -845,7 +846,7 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
         item = response.data['results'][0]
         self.assertEqual(set(item.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
 
     def test_pagination_second_page(self):
         for i in range(51):
@@ -1192,7 +1193,7 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['amount'], '90.00')
         self.assertEqual(response.data['description'], "Dinner")
         self.assertEqual(response.data['payer'], self.m_user.id)
@@ -1240,7 +1241,7 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['amount'], '60.00')
         self.assertEqual(response.data['description'], "Lunch")
 
@@ -1924,6 +1925,61 @@ class GroupExpenseItemizedSplitTest(GroupExpenseViewTestBase):
             self.m_friend.id: Decimal('3333.33'),
             self.m_ghost.id: Decimal('3333.33')})
 
+    # read
+
+    def test_items_read_back_on_expense(self):
+        """the create response and GET both carry the stored receipt in
+        entry order: names, amounts and participant member ids, no weights"""
+        response = self.post_itemized()
+        expense = GroupExpense.objects.get()
+        detail = self.client.get(self.detail_url(expense))
+        for payload in (response.data, detail.data):
+            self.assertEqual(
+                [{**i, 'participants': sorted(i['participants'])} for i in payload['items']],
+                [
+                    {"name": "Nasi goreng", "amount": "60000.00",
+                     "participants": sorted([self.m_user.id, self.m_ghost.id])},
+                    {"name": "Sate ayam", "amount": "30000.00",
+                     "participants": sorted([self.m_user.id, self.m_friend.id])},
+                ])
+
+    def test_items_empty_for_equal_expense(self):
+        """a non-itemized expense reads with an empty items list"""
+        self.post()
+        expense = GroupExpense.objects.get()
+        self.assertEqual(
+            self.client.get(self.detail_url(expense)).data['items'], [])
+
+    def test_items_in_list_response(self):
+        """the list carries each expense's receipt, matching the detail response"""
+        self.post_itemized()
+        expense = GroupExpense.objects.get()
+        detail = self.client.get(self.detail_url(expense))
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['results'][0]['items'], detail.data['items'])
+
+    def test_items_in_request_body_ignored(self):
+        """items is read-only: a top-level items list changes nothing,
+        the only way to write items is through split"""
+        response = self.post_itemized(items=[{"name": "Fake", "amount": "1.00",
+                                              "participants": [{"member": self.m_user.id}]}])
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual({i.name for i in GroupExpenseItem.objects.all()},
+                         {"Nasi goreng", "Sate ayam"})
+
+    def test_list_query_count_independent_of_expense_count(self):
+        """the list prefetches items and participants, so the query count
+        doesn't grow with the number of expenses (no N+1)"""
+        self.post_itemized()
+        with CaptureQueriesContext(connection) as one_expense:
+            self.client.get(self.url)
+        self.post_itemized()
+        self.post_itemized()
+        with CaptureQueriesContext(connection) as three_expenses:
+            self.client.get(self.url)
+        self.assertEqual(len(one_expense), len(three_expenses))
+
     # validation
 
     def test_receipt_total_mismatch_rejected(self):
@@ -2004,6 +2060,7 @@ class GroupExpenseItemizedSplitTest(GroupExpenseViewTestBase):
                     {"member": self.m_user.id}, {"member": self.m_friend.id},
                     {"member": self.m_ghost.id}]}]}}, format='json')
         self.assertEqual(response.status_code, 200)
+        self.assertEqual([i['name'] for i in response.data['items']], ["Es kopi"])
         items = GroupExpenseItem.objects.all()
         self.assertEqual([i.name for i in items], ["Es kopi"])
         self.assertEqual(set(items[0].participants.all()),
@@ -2023,6 +2080,7 @@ class GroupExpenseItemizedSplitTest(GroupExpenseViewTestBase):
                 self.m_user.id, self.m_friend.id, self.m_ghost.id]}}, format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['split_mode'], "EQUAL")
+        self.assertEqual(response.data['items'], [])
         self.assertEqual(GroupExpenseItem.objects.count(), 0)
         shares = {s.member_id: s.share for s in GroupExpenseShare.objects.all()}
         self.assertEqual(shares, {

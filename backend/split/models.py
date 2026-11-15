@@ -117,6 +117,7 @@ class GroupExpenseItem(models.Model):
     participants = models.ManyToManyField(GroupMember, related_name="item_participations")
 
     class Meta:
+        ordering = ['id']  # receipt lines read back in entry order
         constraints = [
             models.CheckConstraint(check=Q(amount__gt=0),
                 name='item_amount_positive'),

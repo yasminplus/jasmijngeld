@@ -74,9 +74,13 @@ class GroupExpenseView(GroupURLView):
     lookup_field = "id"
 
     def get_queryset(self):
+        # prefetch the receipt: every response reads items and their
+        # participants, and without the prefetch the list pays one
+        # query per expense plus one per item (N+1)
         return GroupExpense.objects.filter\
             (group=self.get_group(),
-             deleted_at__isnull=True)
+             deleted_at__isnull=True)\
+            .prefetch_related('items__participants')
 
     def generate_shares(self, expense, pairs):
         """

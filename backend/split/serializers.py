@@ -131,6 +131,13 @@ class SplitSerializer(serializers.Serializer):
         return attrs
 
 
+class ItemReadSerializer(serializers.Serializer):
+    """one stored receipt line as it is on read: name, amount and
+    participant member ids (weights are transient, never stored)"""
+    name = serializers.CharField(read_only=True)
+    amount = serializers.DecimalField(read_only=True, max_digits=14, decimal_places=2)
+    participants = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
+
 class GroupExpenseSerializer(serializers.ModelSerializer):
     payer = GroupMemberField()
     split = SplitSerializer(write_only=True, required=False)
@@ -138,11 +145,12 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
     category = serializers.SlugRelatedField(
         queryset=ExpenseCategory.objects.all(), slug_field='name',
         required=False, allow_null=True)
+    items = ItemReadSerializer(many=True, read_only=True)
 
     class Meta:
         model = GroupExpense
         fields = ['id', 'group', 'amount', 'currency', 'date', 'description',
-                  'category', 'payer', 'split_mode', 'split', 'logged_by',
+                  'category', 'payer', 'split_mode', 'split', 'items', 'logged_by',
                   'created_at', 'updated_at']
         # split_mode is read-only: the view writes it from split's mode,
         # it's never accepted as a bare field
