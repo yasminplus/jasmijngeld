@@ -2736,3 +2736,130 @@ class ViewTokenGenerateTest(GroupExpenseViewTestBase):
         """this endpoint only mints; reading *with* a token is phase 2's
         separate view, and this 405 keeps the two from converging"""
         self.assertEqual(self.client.get(self.url).status_code, 405)
+
+
+class GhostGroupViewTest(GroupExpenseViewTestBase):
+    """
+    The ghost's read-only snapshot.
+
+    Every request in this class is unauthenticated because the token is
+    the whole credential, so setUp undoes the base class's
+    force_authenticate. 
+    On top of the base fixture, this class adds one ledger state:
+    90 EUR paid by m_user, split 45/45 with the ghost, then the ghost
+    paid m_user 10 back -> m_user +35 EUR, ghost -35 EUR, exactly one
+    transfer: ghost -> m_user 35.00 EUR.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.expense = GroupExpense.objects.create(
+            group=cls.group, payer=cls.m_user, logged_by=cls.user,
+            amount=Decimal('90.00'), date=date(2026, 11, 15), description="Dinner")
+        GroupExpenseShare.objects.create(expense=cls.expense, member=cls.m_user,
+                                         share=Decimal('45.00'))
+        GroupExpenseShare.objects.create(expense=cls.expense, member=cls.m_ghost,
+                                         share=Decimal('45.00'))
+        cls.settlement = Settlement.objects.create(
+            group=cls.group, from_member=cls.m_ghost, to_member=cls.m_user,
+            amount=Decimal('10.00'), currency='EUR',
+            date=date(2026, 11, 15), logged_by=cls.user)
+
+    def setUp(self):
+        super().setUp()
+        # the token is the credential: everything below goes anonymous
+        self.client.force_authenticate(user=None)
+        raw, token_hash = generate_view_token()
+        self.raw_token = raw
+        self.m_ghost.view_token_hash = token_hash
+        self.m_ghost.view_token_created_at = timezone.now()
+        self.m_ghost.save(update_fields=['view_token_hash', 'view_token_created_at'])
+        self.url = reverse('split:ghost-view', kwargs={'token': raw})
+
+    def test_valid_token_returns_full_snapshot(self):
+        """200 with all six sections: viewer, group (members inside),
+        expenses, settlements, balances, transfers"""
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.data.keys()),
+                         {'viewer', 'group', 'expenses', 'settlements',
+                          'balances', 'transfers'})
+        # the full group, not the ghost's slice: all three members are here
+        self.assertEqual(len(response.data['group']['members']), 3)
+        self.assertEqual(len(response.data['expenses']), 1)
+        self.assertEqual(len(response.data['settlements']), 1)
+
+    def test_viewer_is_the_ghost(self):
+        """viewer is the member id this token belongs to, so the UI can
+        mark "you" without knowing anything about the token"""
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['viewer'], self.m_ghost.id)
+
+    def test_balances_and_transfers_match_the_services(self):
+        """the snapshot carries group_balances/who_owes_whom output
+        unchanged against the seeded ledger: m_user +35 EUR, ghost
+        -35 EUR, one 35.00 EUR transfer ghost -> m_user"""
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        # int member ids: keys are stringified only at JSON rendering,
+        # so in response.data they are still ints
+        self.assertEqual(response.data['balances'], {
+            self.m_user.id: {'EUR': Decimal('35.00')},
+            self.m_friend.id: {},  # no expenses: empty inner dict, still a key
+            self.m_ghost.id: {'EUR': Decimal('-35.00')},
+        })
+        # TransferSerializer's DecimalField coerces to string during
+        # serialization (DRF's COERCE_DECIMAL_TO_STRING default); balances
+        # above is raw service output and keeps its Decimals. The JSON a
+        # client receives is identical either way.
+        self.assertEqual(response.data['transfers'], [{
+            'from_member': self.m_ghost.id,
+            'to_member': self.m_user.id,
+            'currency': 'EUR',
+            'amount': '35.00'}])
+
+    def test_soft_deleted_expense_excluded_from_snapshot_and_balances(self):
+        """the snapshot filters deleted_at in both the list and the ledger:
+        deleting the dinner leaves only the ghost's 10 EUR settlement,
+        flipping the transfer direction"""
+        self.expense.deleted_at = timezone.now()
+        self.expense.save(update_fields=['deleted_at'])
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data['expenses']), 0)
+        self.assertEqual(len(response.data['settlements']), 1)
+        self.assertEqual(response.data['balances'], {
+            self.m_user.id: {'EUR': Decimal('-10')},
+            self.m_friend.id: {},
+            self.m_ghost.id: {'EUR': Decimal('10')}})
+        self.assertEqual(response.data['transfers'], [{
+            'from_member': self.m_user.id, 'to_member': self.m_ghost.id,
+            'currency': 'EUR', 'amount': '10.00'}])
+
+    def test_rotated_token_is_404(self):
+        """re-minting overwrites the hash: the old raw token is dead,
+        exactly what phase 1 pinned at the storage layer"""
+        _, new_hash = generate_view_token()
+        self.m_ghost.view_token_hash = new_hash
+        self.m_ghost.view_token_created_at = timezone.now()
+        self.m_ghost.save(update_fields=['view_token_hash', 'view_token_created_at'])
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_garbage_token_is_404(self):
+        url = reverse('split:ghost-view', kwargs={'token': 'garbage'})
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_left_ghost_token_is_404(self):
+        self.m_ghost.status = GroupMember.Status.LEFT
+        self.m_ghost.save(update_fields=['status'])
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_write_methods_not_allowed(self):
+        """the only method is get(): every write verb on this URL is 405
+        regardless of token validity — there is no write code on this
+        path for a token to reach"""
+        for method in (self.client.post, self.client.put,
+                       self.client.patch, self.client.delete):
+            self.assertEqual(method(self.url, {}, format='json').status_code, 405)

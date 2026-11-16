@@ -4,15 +4,19 @@ from rest_framework import filters, status
 from rest_framework.generics import (
     CreateAPIView, GenericAPIView, ListCreateAPIView, RetrieveAPIView,
     RetrieveUpdateDestroyAPIView, get_object_or_404)
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
 
 from users.permissions import IsEmailVerified
 from .models import (
     ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement)
 from .serializers import (
-    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, SettlementSerializer)
-from .tokens import generate_view_token
+    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer,
+    SettlementSerializer, TransferSerializer)
+from .services import group_balances, who_owes_whom
+from .tokens import generate_view_token, hash_view_token
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -259,3 +263,47 @@ class ViewTokenGenerateView(GroupURLView):
         member.save(update_fields=['view_token_hash', 'view_token_created_at'])
         return Response({'token': raw, 'created_at': now},
                         status=status.HTTP_201_CREATED)
+
+
+class GhostGroupView(APIView):
+    """
+    the ghost's read-only window into their one group:
+    GET /split/view/<token>/
+
+    Standalone on purpose: not a GroupURLView subclass, no input
+    serializer, and only provides get(). 
+    
+    The token is the credential (AllowAny), rate-limited under its own
+    scope because the link is anonymous and shareable. 
+    Invalid, rotated-away, or non-active-ghost token: 404, indistinguishable.
+    The response must not reveal whether the group even exists.
+
+    Snapshot: viewer, group (members ride along), expenses,
+    settlements, balances, transfers — the full group, not the ghost's
+    slice. The token scopes the group; relevance is the frontend's
+    job, via viewer.
+    """
+    permission_classes = (AllowAny,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = 'view_token'
+
+    def get(self, request, token):
+        ghost = get_object_or_404(
+            GroupMember.objects.select_related('group'),
+            user__isnull=True,
+            status=GroupMember.Status.ACTIVE,
+            view_token_hash=hash_view_token(token))
+        group = ghost.group
+
+        expenses = group.expenses.filter(deleted_at__isnull=True).prefetch_related('items__participants')
+        settlements = group.settlements.filter(deleted_at__isnull=True)
+        balances = group_balances(group)
+
+        return Response({
+            'viewer': ghost.id,
+            'group': ExpenseGroupSerializer(group).data,
+            'expenses': GroupExpenseSerializer(expenses, many=True).data,
+            'settlements': SettlementSerializer(settlements, many=True).data,
+            'balances': balances,
+            'transfers': TransferSerializer(who_owes_whom(balances), many=True).data
+        })

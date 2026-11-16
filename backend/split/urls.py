@@ -1,9 +1,10 @@
 from django.urls import path
 
 from .views import (
-    ExpenseGroupListCreateView, ExpenseGroupRetrieveView, GhostMemberCreateView,
-    GroupExpenseListCreateView, GroupExpenseRetrieveUpdateDeleteView,
-    SettlementListCreateView, ViewTokenGenerateView
+    ExpenseGroupListCreateView, ExpenseGroupRetrieveView, GhostGroupView,
+    GhostMemberCreateView, GroupExpenseListCreateView,
+    GroupExpenseRetrieveUpdateDeleteView, SettlementListCreateView,
+    ViewTokenGenerateView
 )
 
 app_name = 'split'
@@ -18,4 +19,5 @@ urlpatterns = [
     path("groups/<int:group_id>/members/", GhostMemberCreateView.as_view(), name="ghost-member-create"),
     path("groups/<int:group_id>/members/<int:member_id>/view-token/",
          ViewTokenGenerateView.as_view(), name="view-token-generate"),
+    path("view/<str:token>/", GhostGroupView.as_view(), name="ghost-view"),
 ]

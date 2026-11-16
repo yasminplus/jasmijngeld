@@ -311,3 +311,16 @@ class GhostMemberCreateSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         return GroupMemberSerializer(instance, context=self.context).data
+
+
+class TransferSerializer(serializers.Serializer):
+    """
+    one suggested payment from who_owes_whom, for the ghost snapshot:
+    from_member/to_member are member ids. Exists because Transfer is a
+    namedtuple — default JSON rendering would flatten it to an array
+    and lose the field names.
+    """
+    from_member = serializers.IntegerField()
+    to_member = serializers.IntegerField()
+    currency = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2)
