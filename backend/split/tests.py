@@ -2863,3 +2863,129 @@ class GhostGroupViewTest(GroupExpenseViewTestBase):
         for method in (self.client.post, self.client.put,
                        self.client.patch, self.client.delete):
             self.assertEqual(method(self.url, {}, format='json').status_code, 405)
+
+
+class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
+    """
+    View token anchor test: 
+    a view token reads exactly one URL and grants nothing anywhere else. 
+    Every write endpoint in the app — group create, 
+    expense create/PUT/PATCH/DELETE, settlement create,
+    ghost member create, and token generation itself — must reject it
+    however it travels, either via Authorization header or body field. 
+    Explicitly test that the token is rejected on every write
+    endpoint, don't rely on the frontend hiding the button.
+
+    Expected verdict everywhere is 401, not 403 or 404: 
+    requests go out anonymous and the token isn't a JWT, so it dies at
+    authentication, before any view code runs. 
+    Neither of these two is reachable with a token:
+    403 = known user failing a permission, e.g. unverified email; 
+    404 = logged-in non-member, the visibility rule
+    
+    The control test proves the token is genuinely live, so
+    these 401s reject a *working* credential, not a dead one.
+
+    Third layer of write protection, beside GhostWriteAccessTest (a
+    ghost member row authorizes no writes) and GhostGroupViewTest's
+    405 pin (the snapshot view has no write methods at all).
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_authenticate(user=None)
+        raw, token_hash = generate_view_token()
+        self.raw_token = raw
+        self.m_ghost.view_token_hash = token_hash
+        self.m_ghost.view_token_created_at = timezone.now()
+        self.m_ghost.save(update_fields=['view_token_hash', 'view_token_created_at'])
+        self.url = reverse('split:ghost-view', kwargs={'token': raw})
+
+    def make_expense(self, payer, participants, amount='90.00', **kwargs):
+        """expense with equal shares, the way the create view builds them"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=payer, logged_by=self.user,
+            amount=Decimal(amount), date=date(2026, 10, 20),
+            description="Dinner", **kwargs)
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+        return expense
+
+    def detail_expense_url(self, expense):
+        return reverse('split:expense-retrieveupdatedelete',
+                        kwargs={'group_id': self.group.id, 'id': expense.id})
+    
+    def assert_token_grants_nothing(self, method, url, payload=None):
+        """both ways a token can travel, same verdict"""
+        header = getattr(self.client, method)(url, payload, format='json',
+                                              HTTP_AUTHORIZATION=f'Bearer {self.raw_token}')
+        body = getattr(self.client, method)(
+            url, {**(payload or {}), 'view_token': self.raw_token}, format='json')
+        self.assertEqual(header.status_code, 401)
+        self.assertEqual(body.status_code, 401)
+
+    def test_control_the_token_itself_is_valid(self):
+        """the read endpoint accepts this token: the 401s below reject a
+        *working* credential, not a dead one"""
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+
+    def test_create_group_not_allowed(self):
+        """group create is a write too — the only write endpoint not
+        scoped under a group URL"""
+        url = reverse('split:group-listcreate')
+        self.assert_token_grants_nothing('post', url, {"name": "Nope", "currency": "EUR"})
+
+    def test_create_expenses_not_allowed(self):
+        """a fully valid expense payload: any rejection can only come
+        from the auth gate"""
+        expense_url = reverse('split:expense-listcreate',
+                              kwargs={'group_id': self.group.id})
+        payload = self.payload()
+        self.assert_token_grants_nothing('post', expense_url, payload)
+
+    def test_put_expenses_not_allowed(self):
+        """replace a stored expense wholesale"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost])
+        payload = {"amount": "60.00", "date": "2026-11-04",
+                    "description": "Lunch", "payer": self.m_user.id,
+                    "split": {"mode": "EQUAL",
+                            "participants": [self.m_user.id, self.m_friend.id]}}
+        self.assert_token_grants_nothing('put', self.detail_expense_url(expense), payload)
+        
+    def test_patch_expenses_not_allowed(self):
+        """partial edit of a stored expense"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost])
+        self.assert_token_grants_nothing('patch', self.detail_expense_url(expense), 
+                                         {"amount": "60.00"})
+
+    def test_delete_expenses_not_allowed(self):
+        """soft-delete a stored expense"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost])
+        self.assert_token_grants_nothing('delete', self.detail_expense_url(expense))
+
+    def test_create_settlement_not_allowed(self):
+        """record a payment between two members of the group"""
+        url = reverse('split:settlement-listcreate', kwargs={'group_id': self.group.id})
+        payload = {
+            "amount": "30.00",
+            "date": "2026-11-04",
+            "from_member": self.m_friend.id,
+            "to_member": self.m_user.id,
+        }
+        self.assert_token_grants_nothing('post', url, payload)
+
+    def test_create_ghost_member_not_allowed(self):
+        """adding another ghost"""
+        url = reverse('split:ghost-member-create', kwargs={'group_id': self.group.id})
+        payload = {"display_name": "Dad"}
+        self.assert_token_grants_nothing('post', url, payload)
+
+    def test_generate_view_token_not_allowed(self):
+        """self-targeting: rotating a token *with* a token — the write
+        a token-holder would most plausibly probe"""
+        url = reverse('split:view-token-generate',
+                      kwargs={'group_id': self.group.id, 'member_id': self.m_ghost.id})
+        self.assert_token_grants_nothing('post', url)
