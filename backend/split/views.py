@@ -1,16 +1,18 @@
 from django.db import transaction
 from django.utils import timezone
-from rest_framework import filters
+from rest_framework import filters, status
 from rest_framework.generics import (
     CreateAPIView, GenericAPIView, ListCreateAPIView, RetrieveAPIView,
     RetrieveUpdateDestroyAPIView, get_object_or_404)
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 
 from users.permissions import IsEmailVerified
 from .models import (
     ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement)
 from .serializers import (
     ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, SettlementSerializer)
+from .tokens import generate_view_token
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -225,3 +227,35 @@ class GhostMemberCreateView(GroupURLView, CreateAPIView):
         # user=None is explicit defense: ghosts are the only thing
         # this endpoint can ever create
         serializer.save(group=self.get_group(), user=None)
+
+
+class ViewTokenGenerateView(GroupURLView):
+    """
+    mint (or rotate) a ghost member's view-only link token:
+    POST groups/<gid>/members/<id>/view-token/, no body.
+
+    Access is the shared visibility rule: 
+    logged-in, verified, active real member of the group, else 404. 
+    The target must be an active ghost of the same group (400 otherwise).
+    View links are the ghost access path.
+
+    Only the hash is stored. The raw token appears exactly once, in
+    this response, and is unrecoverable afterwards. Every call mints
+    a fresh token and overwrites the hash, so at most one token per
+    member works, which makes re-POSTing both rotation and revocation.
+    """
+
+    def post(self, request, *args, **kwargs):
+        # scoped to the URL's group, so a member id from another group
+        # is simply not found
+        member = get_object_or_404(self.get_group().members, id=kwargs['member_id'])
+        if not (member.is_ghost and member.status == GroupMember.Status.ACTIVE):
+            return Response({'detail': 'view tokens exist only for active ghost members.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        raw, token_hash = generate_view_token()
+        now = timezone.now()
+        member.view_token_hash = token_hash
+        member.view_token_created_at = now
+        member.save(update_fields=['view_token_hash', 'view_token_created_at'])
+        return Response({'token': raw, 'created_at': now},
+                        status=status.HTTP_201_CREATED)

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, connection, transaction
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -18,6 +18,7 @@ from users.tests import ForceVerifyEmailAPIClient
 from expenses.models import ExpenseCategory
 from .models import ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement
 from .services import Transfer, group_balances, itemized_shares, split_equal, split_weighted, who_owes_whom
+from .tokens import generate_view_token, hash_view_token
 
 
 def make_user(email, first_name="Test"):
@@ -2571,11 +2572,7 @@ class GhostMemberCreateTest(GroupExpenseViewTestBase):
 
 class GhostWriteAccessTest(APITestCase):
     """
-    step 9's explicit write rule: every write endpoint requires a
-    logged-in User who is an active *real* GroupMember. get_group
-    matches on members__user, and a ghost row has user=null, so a
-    group whose members are all ghosts grants nothing on any write
-    endpoint, no matter who asks. This is the anchor step 10's ghost
+    every write endpoint requires a logged-in User who is an active *real* GroupMember. get_group matches on members__user, and a ghost row has user=null, so a group whose members are all ghosts grants nothing on any write endpoint, no matter who asks. This is the anchor that ghost
     view tokens must never bypass.
     """
     client_class = ForceVerifyEmailAPIClient
@@ -2632,3 +2629,110 @@ class GhostWriteAccessTest(APITestCase):
         self.assertEqual(member.status_code, 404)
         self.assertEqual(Settlement.objects.count(), 0)
         self.assertEqual(self.group.members.count(), 2)
+
+
+class ViewTokenHashTest(SimpleTestCase):
+    """pure-function battery for the token hash, in the spirit of
+    SplitEqualTest: the properties the read endpoint's lookup relies on"""
+    def test_same_token_hashes_the_same(self):
+        # deterministic: without this, there is nothing to look a token up by
+        self.assertEqual(hash_view_token("abc123"), hash_view_token("abc123"))
+
+    def test_hash_is_sha256_hex(self):
+        # 64 lowercase hex chars: the shape stored in view_token_hash
+        self.assertRegex(hash_view_token("abc123"), r'^[0-9a-f]{64}$')
+
+    def test_different_tokens_hash_differently(self):
+        self.assertNotEqual(hash_view_token("abc"), hash_view_token("abd"))
+
+    def test_keyed_by_secret_key(self):
+        # a leaked database alone (no SECRET_KEY) maps no token to any member
+        with override_settings(SECRET_KEY="one"):
+            a = hash_view_token("abc")
+        with override_settings(SECRET_KEY="two"):
+            b = hash_view_token("abc")
+        self.assertNotEqual(a, b)
+
+
+class ViewTokenGenerateTest(GroupExpenseViewTestBase):
+    """minting and rotating a ghost's view token"""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse('split:view-token-generate',
+                           kwargs={'group_id': self.group.id, 'member_id': self.m_ghost.id})
+
+    def test_generate_returns_token_and_stores_only_the_hash(self):
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 201)
+        self.assertIn('token', response.data)
+        self.assertIn('created_at', response.data)
+        self.m_ghost.refresh_from_db()
+        # stored value is the hash of the returned raw token, never the raw token
+        self.assertEqual(self.m_ghost.view_token_hash, hash_view_token(response.data['token']))
+        self.assertNotEqual(self.m_ghost.view_token_hash, response.data['token'])
+        self.assertIsNotNone(self.m_ghost.view_token_created_at)
+
+    def test_rotate_replaces_the_hash(self):
+        """a second POST mints a new token and the first one's hash is gone:
+        at most one token per ghost ever works"""
+        first = self.client.post(self.url).data['token']
+        second = self.client.post(self.url).data['token']
+        self.assertNotEqual(first, second)
+        self.m_ghost.refresh_from_db()
+        self.assertEqual(self.m_ghost.view_token_hash, hash_view_token(second))
+        self.assertNotEqual(self.m_ghost.view_token_hash, hash_view_token(first))
+
+    def test_real_member_target_is_400(self):
+        """real members have logins; view links are the ghost access path"""
+        url = reverse('split:view-token-generate',
+                      kwargs={'group_id': self.group.id, 'member_id': self.m_user.id})
+        self.assertEqual(self.client.post(url).status_code, 400)
+        self.m_user.refresh_from_db()
+        self.assertIsNone(self.m_user.view_token_hash)
+        self.assertIsNone(self.m_user.view_token_created_at)
+
+    def test_ghost_who_left_is_400(self):
+        self.m_ghost.status = GroupMember.Status.LEFT
+        self.m_ghost.save()
+        self.assertEqual(self.client.post(self.url).status_code, 400)
+        self.m_ghost.refresh_from_db()
+        self.assertIsNone(self.m_ghost.view_token_hash)
+
+    def test_member_of_another_group_is_404(self):
+        """the lookup is scoped to the URL's group, so a foreign member id
+        is just not found, never minted for"""
+        url = reverse('split:view-token-generate',
+                      kwargs={'group_id': self.group.id, 'member_id': self.m_other.id})
+        self.assertEqual(self.client.post(url).status_code, 404)
+        self.m_other.refresh_from_db()
+        self.assertIsNone(self.m_other.view_token_hash)
+
+    def test_non_member_caller_is_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.post(self.url).status_code, 404)
+        self.m_ghost.refresh_from_db()
+        self.assertIsNone(self.m_ghost.view_token_hash)
+
+    def test_member_who_left_gets_404(self):
+        self.m_user.status = GroupMember.Status.LEFT
+        self.m_user.save()
+        self.assertEqual(self.client.post(self.url).status_code, 404)
+        self.m_ghost.refresh_from_db()
+        self.assertIsNone(self.m_ghost.view_token_hash)
+
+    def test_unauthenticated_rejected(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.post(self.url).status_code, 401)
+
+    def test_unverified_email_rejected(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.friend.is_verified = False
+        self.friend.save()
+        client.force_authenticate(user=self.friend)
+        self.assertEqual(client.post(self.url).status_code, 403)
+
+    def test_get_not_allowed(self):
+        """this endpoint only mints; reading *with* a token is phase 2's
+        separate view, and this 405 keeps the two from converging"""
+        self.assertEqual(self.client.get(self.url).status_code, 405)
