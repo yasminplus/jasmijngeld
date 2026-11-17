@@ -162,3 +162,44 @@ class Settlement(models.Model):
 
     def __str__(self):
         return f'{self.from_member} -> {self.to_member}: {self.amount} {self.currency}'
+
+
+class GroupInvite(models.Model):
+    """
+    an invitation to join one group as a real member.
+
+    The link is the whole credential: no email binding on accept —
+    whoever holds a pending, unexpired token and passes the auth
+    gates (logged in, email verified) joins. `email` is only the
+    delivery address the invite mail was sent to; it gates nothing.
+
+    Single-use is "set accepted_at" (null = pending). Only the
+    token's HMAC hash is stored (same scheme as view tokens);
+    rotate-and-resend overwrites it, so at most one working token
+    per pending invite ever exists.
+    """
+    group = models.ForeignKey(ExpenseGroup, on_delete=models.PROTECT, related_name="invites")
+    email = models.EmailField()  # delivery address for the mail, nothing more
+    token_hash = models.CharField(max_length=128, unique=True)
+    invited_by = models.ForeignKey(User, on_delete=models.RESTRICT, related_name="sent_invites")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    accepted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            # at most one *pending* invite per email per group; a fresh
+            # invite can be issued once the previous one was accepted
+            # or expired-and-rotated away
+            models.UniqueConstraint(
+                fields=['group', 'email'],
+                condition=Q(accepted_at__isnull=True),
+                name='unique_group_email_pending'),
+        ]
+
+    @property
+    def is_pending(self):
+        return self.accepted_at is None
+
+    def __str__(self):
+        return f'{self.group}: {self.email}'
