@@ -18,7 +18,7 @@ from users.tests import ForceVerifyEmailAPIClient
 from expenses.models import ExpenseCategory
 from .models import ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement
 from .services import Transfer, group_balances, itemized_shares, split_equal, split_weighted, who_owes_whom
-from .tokens import generate_view_token, hash_view_token
+from .tokens import generate_token, hash_token
 
 
 def make_user(email, first_name="Test"):
@@ -2636,21 +2636,21 @@ class ViewTokenHashTest(SimpleTestCase):
     SplitEqualTest: the properties the read endpoint's lookup relies on"""
     def test_same_token_hashes_the_same(self):
         # deterministic: without this, there is nothing to look a token up by
-        self.assertEqual(hash_view_token("abc123"), hash_view_token("abc123"))
+        self.assertEqual(hash_token("abc123"), hash_token("abc123"))
 
     def test_hash_is_sha256_hex(self):
         # 64 lowercase hex chars: the shape stored in view_token_hash
-        self.assertRegex(hash_view_token("abc123"), r'^[0-9a-f]{64}$')
+        self.assertRegex(hash_token("abc123"), r'^[0-9a-f]{64}$')
 
     def test_different_tokens_hash_differently(self):
-        self.assertNotEqual(hash_view_token("abc"), hash_view_token("abd"))
+        self.assertNotEqual(hash_token("abc"), hash_token("abd"))
 
     def test_keyed_by_secret_key(self):
         # a leaked database alone (no SECRET_KEY) maps no token to any member
         with override_settings(SECRET_KEY="one"):
-            a = hash_view_token("abc")
+            a = hash_token("abc")
         with override_settings(SECRET_KEY="two"):
-            b = hash_view_token("abc")
+            b = hash_token("abc")
         self.assertNotEqual(a, b)
 
 
@@ -2669,7 +2669,7 @@ class ViewTokenGenerateTest(GroupExpenseViewTestBase):
         self.assertIn('created_at', response.data)
         self.m_ghost.refresh_from_db()
         # stored value is the hash of the returned raw token, never the raw token
-        self.assertEqual(self.m_ghost.view_token_hash, hash_view_token(response.data['token']))
+        self.assertEqual(self.m_ghost.view_token_hash, hash_token(response.data['token']))
         self.assertNotEqual(self.m_ghost.view_token_hash, response.data['token'])
         self.assertIsNotNone(self.m_ghost.view_token_created_at)
 
@@ -2680,8 +2680,8 @@ class ViewTokenGenerateTest(GroupExpenseViewTestBase):
         second = self.client.post(self.url).data['token']
         self.assertNotEqual(first, second)
         self.m_ghost.refresh_from_db()
-        self.assertEqual(self.m_ghost.view_token_hash, hash_view_token(second))
-        self.assertNotEqual(self.m_ghost.view_token_hash, hash_view_token(first))
+        self.assertEqual(self.m_ghost.view_token_hash, hash_token(second))
+        self.assertNotEqual(self.m_ghost.view_token_hash, hash_token(first))
 
     def test_real_member_target_is_400(self):
         """real members have logins; view links are the ghost access path"""
@@ -2770,7 +2770,7 @@ class GhostGroupViewTest(GroupExpenseViewTestBase):
         super().setUp()
         # the token is the credential: everything below goes anonymous
         self.client.force_authenticate(user=None)
-        raw, token_hash = generate_view_token()
+        raw, token_hash = generate_token()
         self.raw_token = raw
         self.m_ghost.view_token_hash = token_hash
         self.m_ghost.view_token_created_at = timezone.now()
@@ -2841,7 +2841,7 @@ class GhostGroupViewTest(GroupExpenseViewTestBase):
     def test_rotated_token_is_404(self):
         """re-minting overwrites the hash: the old raw token is dead,
         exactly what phase 1 pinned at the storage layer"""
-        _, new_hash = generate_view_token()
+        _, new_hash = generate_token()
         self.m_ghost.view_token_hash = new_hash
         self.m_ghost.view_token_created_at = timezone.now()
         self.m_ghost.save(update_fields=['view_token_hash', 'view_token_created_at'])
@@ -2894,7 +2894,7 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
     def setUp(self):
         super().setUp()
         self.client.force_authenticate(user=None)
-        raw, token_hash = generate_view_token()
+        raw, token_hash = generate_token()
         self.raw_token = raw
         self.m_ghost.view_token_hash = token_hash
         self.m_ghost.view_token_created_at = timezone.now()

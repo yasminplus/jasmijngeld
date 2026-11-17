@@ -211,6 +211,10 @@ AUTH_USER_MODEL = "users.User"
 VERIFY_EMAIL_TIMEOUT = 43200
 PASSWORD_RESET_TIMEOUT = 3600
 
+# Split: group invite link lifetime, in seconds (3 days. The link is the
+# whole credential, so expiry is the real control)
+INVITE_TIMEOUT = 259200
+
 EMAIL_VERIFY_EMAIL_SUBJECT = 'Verify your email'
 EMAIL_RESET_PASSWORD_SUBJECT = 'You have requested to reset your password'
 

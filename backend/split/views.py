@@ -16,7 +16,7 @@ from .serializers import (
     ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer,
     SettlementSerializer, TransferSerializer)
 from .services import group_balances, who_owes_whom
-from .tokens import generate_view_token, hash_view_token
+from .tokens import generate_token, hash_token
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -256,7 +256,7 @@ class ViewTokenGenerateView(GroupURLView):
         if not (member.is_ghost and member.status == GroupMember.Status.ACTIVE):
             return Response({'detail': 'view tokens exist only for active ghost members.'},
                             status=status.HTTP_400_BAD_REQUEST)
-        raw, token_hash = generate_view_token()
+        raw, token_hash = generate_token()
         now = timezone.now()
         member.view_token_hash = token_hash
         member.view_token_created_at = now
@@ -292,7 +292,7 @@ class GhostGroupView(APIView):
             GroupMember.objects.select_related('group'),
             user__isnull=True,
             status=GroupMember.Status.ACTIVE,
-            view_token_hash=hash_view_token(token))
+            view_token_hash=hash_token(token))
         group = ghost.group
 
         expenses = group.expenses.filter(deleted_at__isnull=True).prefetch_related('items__participants')
