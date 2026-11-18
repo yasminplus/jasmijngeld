@@ -324,7 +324,8 @@ def send_invite_email(invite, token):
     is logged, not raised because the invite row is already recorded.
     """
     url = '{fe_url}/invite/{token}'.format(fe_url=settings.FRONTEND_URL, token=token)
-    logger.info('invite link for group %s: %s', invite.group_id, url)
+    logger.info('invite mail sent for group %s to %s',
+                invite.group_id, invite.email)
     context = {
         'group': invite.group,
         'inviter': invite.invited_by,
@@ -357,6 +358,7 @@ class GroupInviteView(GroupURLView):
     throttle_scope = 'invite'
 
     def post(self, request, *args, **kwargs):
+        print('in GroupInviteView')
         group = self.get_group()
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -381,3 +383,50 @@ class GroupInviteView(GroupURLView):
         send_invite_email(invite, raw)
         return Response({'token': raw, 'expires_at': expires_at},
                         status=status.HTTP_201_CREATED)
+
+
+class AcceptInvitationView(APIView):
+    """
+    accept a group invite: POST invites/<token>/accept, no body.
+
+    Logged-in and email-verified; the token is the credential —
+    whoever holds a valid link joins, with no relation to the
+    invited email required (see GroupInvite). Unknown token → 404;
+    used or expired invite → 410 — distinguishable from a garbage
+    token on purpose, so an honest holder knows to ask for a
+    re-invite.
+
+    One transaction decides the member outcome: no row → create;
+    LEFT row → reactivate the same row (join date and history stay
+    continuous); already active → idempotent success. Every success
+    consumes the invite; the response carries the group id, enough
+    for the frontend to redirect into the group.
+    """
+
+    permission_classes = (IsAuthenticated, IsEmailVerified)
+
+    def post(self, request, token):
+        invite = get_object_or_404(GroupInvite, token_hash=hash_token(token))
+        if invite.accepted_at is not None:
+            return Response({'detail': 'invite already used'}, status=status.HTTP_410_GONE)
+        if invite.expires_at <= timezone.now():
+            return Response({'detail': 'invite expired'}, status=status.HTTP_410_GONE)
+
+        with transaction.atomic():
+            # update GroupInvite
+            invite.accepted_at = timezone.now()
+            invite.save(update_fields=['accepted_at'])
+            
+            # check if rejoining
+            member = GroupMember.objects.filter(
+                group=invite.group,user=request.user).first()
+            if not member:
+                # insert a new GroupMember
+                member = GroupMember.objects.create(
+                    group=invite.group, user=request.user)
+            elif member.status == GroupMember.Status.LEFT:
+                member.left_at = None
+                member.status = GroupMember.Status.ACTIVE
+                member.save(update_fields=['left_at', 'status'])
+        
+        return Response({'group': invite.group_id})

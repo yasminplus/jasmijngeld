@@ -1,8 +1,8 @@
 from django.urls import path
 
 from .views import (
-    ExpenseGroupListCreateView, ExpenseGroupRetrieveView, GhostGroupView,
-    GhostMemberCreateView, GroupExpenseListCreateView,
+    AcceptInvitationView, ExpenseGroupListCreateView, ExpenseGroupRetrieveView, 
+    GhostGroupView, GhostMemberCreateView, GroupExpenseListCreateView,
     GroupExpenseRetrieveUpdateDeleteView, GroupInviteView, SettlementListCreateView,
     ViewTokenGenerateView
 )
@@ -21,4 +21,5 @@ urlpatterns = [
     path("groups/<int:group_id>/members/<int:member_id>/view-token/",
          ViewTokenGenerateView.as_view(), name="view-token-generate"),
     path("view/<str:token>/", GhostGroupView.as_view(), name="ghost-view"),
+    path("invites/<str:token>/accept/", AcceptInvitationView.as_view(), name="accept-invitation"),
 ]
