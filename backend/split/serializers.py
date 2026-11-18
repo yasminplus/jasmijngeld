@@ -3,7 +3,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from expenses.models import ExpenseCategory
-from .models import ExpenseGroup, GroupExpense, GroupMember, Settlement
+from .models import ExpenseGroup, GroupExpense, GroupInvite, GroupMember, Settlement
 from .services import itemized_shares, split_equal
 
 
@@ -324,3 +324,25 @@ class TransferSerializer(serializers.Serializer):
     to_member = serializers.IntegerField()
     currency = serializers.CharField()
     amount = serializers.DecimalField(max_digits=14, decimal_places=2)
+
+
+class GroupInviteSerializer(serializers.ModelSerializer):
+    """
+    create-input for a group invite: {"email": "mom@example.com"}.
+    group, invited_by and the token fields are set by the view.
+    Raises 400 when the email already belongs to an active
+    member of the group.
+    """
+
+    class Meta:
+        model = GroupInvite
+        fields = ['email']
+
+    def validate_email(self, value):
+        # active only so a member who left can be re-invited (rejoin path)
+        if GroupMember.objects.filter(
+                group=self.context['group'], user__email__iexact=value,
+                status=GroupMember.Status.ACTIVE).exists():
+            raise serializers.ValidationError(
+                "a member with this email is already in this group")
+        return value

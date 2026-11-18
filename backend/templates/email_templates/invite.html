@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Lexend:wght@100..900&family=Inter:ital,wght@0,300;0,400;0,500;0,600;0,700;1,300;1,400;1,500;1,600;1,700&display=swap" rel="stylesheet">
+    <title>Group invitation</title>
+    <style>
+        :root{
+            box-sizing: border-box;
+        }
+        .font-brand {
+            font-family: 'Lexend', sans-serif;
+            padding-bottom: 0.6em;
+        }
+        body {
+            font-size: 0.9em;
+            line-height: 1.3em;
+            font-family: 'Inter', serif;
+        }
+        button > a, #a_button {
+            text-decoration: none;
+            color: ghostwhite;
+        }
+        button > a:hover {
+            color: ghostwhite;
+        }
+        button > a:active, button a:focus {
+            outline: none;
+            border: none;
+        }
+        button {
+            border: none;
+            cursor: pointer;
+            background: #2E8B57;
+            color: ghostwhite;
+            letter-spacing: 0.05em;
+            border-radius: 0.4em;
+            font-size: 1.2em;
+            padding: 0.6em 2em;
+        }
+        button:hover {
+            background: #4EAB77
+        }
+        button:active, button:focus {
+            background-color: #123823;
+            position: relative;
+        }
+    </style>
+</head>
+<body>
+    <h1 class="font-brand">JasmijnGeld</h1>
+    <p>
+        {{ inviter.get_full_name }} has invited you to join the group
+        <strong>{{ group.name }}</strong> on JasmijnGeld.
+    </p>
+    <button>
+        <a href="{{ url }}" id="a_button">Join group</a>
+    </button>
+    <p>
+        If you're having trouble, you can copy and paste this URL into your browser:
+    </p>
+    <p>
+        <a href="{{ url }}">{{ url }}</a>
+    </p>
+    <p>
+        This link is valid for {{ expiration }} and can be used only once. If you
+        already have an account, log in first and then open the link. Otherwise,
+        it will guide you through signing up.
+    </p>
+    <p>
+        If you did not expect this invitation, please ignore this email.
+    </p>
+    <p>
+        Sincerely,<br/>
+        The JasmijnGeld Team
+    </p>
+</body>
+</html>

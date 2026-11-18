@@ -1,11 +1,8 @@
 """
-secret-token primitives for the split app: mint a raw url-safe token,
-store only its HMAC-SHA256 hash, look the row up by hash later.
-
-Two users: ghost view links (stored in GroupMember.view_token_hash)
-and group invites (GroupInvite.token_hash). generate returns (raw,
-hash) so callers store the hash while handing out the raw value
-exactly once.
+secret-token primitives for the split app: mint a raw url-safe
+token, store only its HMAC-SHA256 hash, look the row up by hash
+later (GroupMember.view_token_hash, GroupInvite.token_hash). 
+Hand out the raw value exactly once; store only the hash.
 """
 import hashlib
 import hmac
@@ -37,11 +34,9 @@ def generate_token() -> Tuple[str, str]:
     """
     Mint a fresh secret token: returns (raw, hash).
 
-    The raw value is returned to the caller exactly once by the
-    generate endpoint (view links) or the invite mail (invites),
-    and never stored. Overwriting the stored hash is what
-    invalidates the previous token, so every regenerate call
-    rotates.
+    The raw value is handed out exactly once and never stored.
+    Overwriting the stored hash is what invalidates the previous
+    token, so every regenerate call rotates.
     """
     raw = token_urlsafe(32)  # 256 bits of entropy, url-safe by construction
     return raw, hash_token(raw)

@@ -170,13 +170,8 @@ class GroupInvite(models.Model):
 
     The link is the whole credential: no email binding on accept —
     whoever holds a pending, unexpired token and passes the auth
-    gates (logged in, email verified) joins. `email` is only the
-    delivery address the invite mail was sent to; it gates nothing.
-
-    Single-use is "set accepted_at" (null = pending). Only the
-    token's HMAC hash is stored (same scheme as view tokens);
-    rotate-and-resend overwrites it, so at most one working token
-    per pending invite ever exists.
+    gates joins. Single-use: accepted_at set means consumed;
+    rotation leaves at most one working token per pending invite.
     """
     group = models.ForeignKey(ExpenseGroup, on_delete=models.PROTECT, related_name="invites")
     email = models.EmailField()  # delivery address for the mail, nothing more
@@ -188,9 +183,9 @@ class GroupInvite(models.Model):
 
     class Meta:
         constraints = [
-            # at most one *pending* invite per email per group; a fresh
-            # invite can be issued once the previous one was accepted
-            # or expired-and-rotated away
+            # one row to rotate per (group, email): re-inviting a pending
+            # email reuses it; a new row only fits after the previous
+            # was accepted
             models.UniqueConstraint(
                 fields=['group', 'email'],
                 condition=Q(accepted_at__isnull=True),

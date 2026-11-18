@@ -1,4 +1,10 @@
+import logging
+from datetime import timedelta
+
+from django.conf import settings
+from django.core.mail import send_mail
 from django.db import transaction
+from django.template.loader import render_to_string
 from django.utils import timezone
 from rest_framework import filters, status
 from rest_framework.generics import (
@@ -11,12 +17,15 @@ from rest_framework.views import APIView
 
 from users.permissions import IsEmailVerified
 from .models import (
-    ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement)
+    ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare,
+    GroupInvite, GroupMember, Settlement)
 from .serializers import (
-    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer,
+    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, GroupInviteSerializer,
     SettlementSerializer, TransferSerializer)
 from .services import group_balances, who_owes_whom
 from .tokens import generate_token, hash_token
+
+logger = logging.getLogger(__name__)
 
 
 class ExpenseGroupView(GenericAPIView):
@@ -65,7 +74,7 @@ class GroupURLView(GenericAPIView):
         # The match is on members__user, so a ghost row (user=null) can never
         # satisfy it — every write needs a logged-in User who is an active
         # *real* member, whatever the member rows look like. GhostWriteAccess
-        # tests pin this; step 10's ghost view tokens must never reach a write.
+        # tests pin this; ghost view tokens must never reach a write.
         return get_object_or_404(
             ExpenseGroup.objects.filter(
                 members__user=self.request.user,
@@ -307,3 +316,68 @@ class GhostGroupView(APIView):
             'balances': balances,
             'transfers': TransferSerializer(who_owes_whom(balances), many=True).data
         })
+
+
+def send_invite_email(invite, token):
+    """
+    render and send the invite mail to invite.email; a mail outage
+    is logged, not raised because the invite row is already recorded.
+    """
+    url = '{fe_url}/invite/{token}'.format(fe_url=settings.FRONTEND_URL, token=token)
+    logger.info('invite link for group %s: %s', invite.group_id, url)
+    context = {
+        'group': invite.group,
+        'inviter': invite.invited_by,
+        'url': url,
+        'expiration': f"{settings.INVITE_TIMEOUT // 86400} days",
+    }
+    try:
+        send_mail(settings.INVITE_EMAIL_SUBJECT,
+                  render_to_string('invite.txt', context),
+                  settings.DEFAULT_FROM_EMAIL,
+                  [invite.email],
+                  fail_silently=not settings.DEBUG,
+                  html_message=render_to_string('invite.html', context))
+    except Exception as e:
+        logger.error(e)
+
+
+class GroupInviteView(GroupURLView):
+    """
+    invite a real user to the group: POST groups/<gid>/invites/,
+    {"email": "mom@example.com"}.
+
+    Access is the shared GroupURLView rule. The mailed link is the
+    whole credential — see GroupInvite. Re-inviting a pending email
+    rotates, so the previous link dies. The raw token appears
+    exactly once, in this response. Throttled because it sends mail.
+    """
+    serializer_class = GroupInviteSerializer
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = 'invite'
+
+    def post(self, request, *args, **kwargs):
+        group = self.get_group()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data['email']
+
+        raw, token_hash = generate_token()
+        expires_at = timezone.now() + timedelta(seconds=settings.INVITE_TIMEOUT)
+        # rotate-or-create: a lost insert race (same email invited at the
+        # same moment) is a 500 from unique_group_email_pending; the retry
+        # then lands here and rotates
+        invite = GroupInvite.objects.filter(
+            group=group, email__iexact=email, accepted_at__isnull=True).first()
+        if invite:
+            invite.token_hash = token_hash
+            invite.expires_at = expires_at
+            invite.save(update_fields=['token_hash', 'expires_at'])
+        else:
+            invite = GroupInvite.objects.create(
+                group=group, email=email, invited_by=request.user,
+                token_hash=token_hash, expires_at=expires_at)
+
+        send_invite_email(invite, raw)
+        return Response({'token': raw, 'expires_at': expires_at},
+                        status=status.HTTP_201_CREATED)

@@ -1,9 +1,10 @@
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -16,7 +17,9 @@ from rest_framework.test import APIClient, APITestCase
 from users.tests import ForceVerifyEmailAPIClient
 
 from expenses.models import ExpenseCategory
-from .models import ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare, GroupMember, Settlement
+from .models import (
+    ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare,
+    GroupInvite, GroupMember, Settlement)
 from .services import Transfer, group_balances, itemized_shares, split_equal, split_weighted, who_owes_whom
 from .tokens import generate_token, hash_token
 
@@ -2449,7 +2452,7 @@ class SettlementTest(GroupExpenseViewTestBase):
         self.assertEqual(after, before)
 
     def test_ghost_can_send_and_receive(self):
-        """a ghost can be on either side of a settlement (full proof is plan step 9)"""
+        """a ghost can be on either side of a settlement"""
         response = self.client.post(self.url,
                                     self.payload(from_member=self.m_ghost.id, amount="5.00"), format='json')
         self.assertEqual(response.status_code, 201)
@@ -2989,3 +2992,77 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
         url = reverse('split:view-token-generate',
                       kwargs={'group_id': self.group.id, 'member_id': self.m_ghost.id})
         self.assert_token_grants_nothing('post', url)
+
+
+class GroupInviteCreateTest(GroupExpenseViewTestBase):
+    """creating and rotating group invites"""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse('split:group-invite', kwargs={'group_id': self.group.id})
+
+    def invite(self, email):
+        return self.client.post(self.url, {'email': email}, format='json')
+
+    def test_create_stores_hash_and_returns_raw_token_once(self):
+        response = self.invite('new@gmail.com')
+        self.assertEqual(response.status_code, 201)
+        invite = GroupInvite.objects.get()
+        self.assertEqual(invite.group, self.group)
+        self.assertEqual(invite.email, 'new@gmail.com')
+        self.assertEqual(invite.invited_by, self.user)
+        self.assertEqual(invite.token_hash, hash_token(response.data['token']))
+        self.assertNotEqual(invite.token_hash, response.data['token'])
+        self.assertIsNone(invite.accepted_at)
+        self.assertIn('expires_at', response.data)
+
+    def test_expiry_comes_from_invite_timeout(self):
+        self.invite('new@gmail.com')
+        invite = GroupInvite.objects.get()
+        expected = timezone.now() + timedelta(seconds=settings.INVITE_TIMEOUT)
+        self.assertLess(abs((invite.expires_at - expected).total_seconds()), 5)
+
+    def test_active_member_email_400(self):
+        # iexact: the case difference must not slip the address past the check
+        response = self.invite('PUTRA@gmail.com')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(GroupInvite.objects.count(), 0)
+
+    def test_left_member_can_be_reinvited(self):
+        left = make_user('left@gmail.com', 'Left')
+        GroupMember.objects.create(
+            group=self.group, user=left, status=GroupMember.Status.LEFT)
+        response = self.invite('left@gmail.com')
+        self.assertEqual(response.status_code, 201)
+
+    def test_member_of_another_group_is_invitable(self):
+        response = self.invite('sari@gmail.com')
+        self.assertEqual(response.status_code, 201)
+
+    def test_invalid_email_400(self):
+        response = self.invite('not-an-email')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(GroupInvite.objects.count(), 0)
+
+    def test_reinvite_rotates_the_pending_row(self):
+        first = self.invite('new@gmail.com').data['token']
+        second = self.invite('NEW@gmail.com')  # iexact finds the pending row
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(GroupInvite.objects.count(), 1)
+        invite = GroupInvite.objects.get()
+        self.assertEqual(invite.token_hash, hash_token(second.data['token']))
+        self.assertNotEqual(invite.token_hash, hash_token(first))
+
+    def test_reinvite_after_accept_creates_a_new_row(self):
+        self.invite('new@gmail.com')
+        GroupInvite.objects.update(accepted_at=timezone.now())
+        response = self.invite('new@gmail.com')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(GroupInvite.objects.count(), 2)
+        self.assertEqual(GroupInvite.objects.filter(accepted_at__isnull=True).count(), 1)
+
+    def test_non_member_caller_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        response = self.invite('new@gmail.com')
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(GroupInvite.objects.count(), 0)

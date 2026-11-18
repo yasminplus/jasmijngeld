@@ -157,6 +157,8 @@ REST_FRAMEWORK = {
         # ghost view links: anonymous and shareable, so rate-limited
         # under their own scope (ScopedRateThrottle on the view only)
         'view_token': '30/min',
+        # invite creation sends mail: cost- and spam-bearing
+        'invite': '30/day',
     },
 }
 
@@ -211,12 +213,13 @@ AUTH_USER_MODEL = "users.User"
 VERIFY_EMAIL_TIMEOUT = 43200
 PASSWORD_RESET_TIMEOUT = 3600
 
-# Split: group invite link lifetime, in seconds (3 days. The link is the
-# whole credential, so expiry is the real control)
+# Split invite links: 3 days. The link is the whole credential,
+# so expiry is the real control
 INVITE_TIMEOUT = 259200
 
 EMAIL_VERIFY_EMAIL_SUBJECT = 'Verify your email'
 EMAIL_RESET_PASSWORD_SUBJECT = 'You have requested to reset your password'
+INVITE_EMAIL_SUBJECT = 'You have been invited to join a group'
 
 # Login with Google
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
