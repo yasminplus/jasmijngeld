@@ -358,7 +358,6 @@ class GroupInviteView(GroupURLView):
     throttle_scope = 'invite'
 
     def post(self, request, *args, **kwargs):
-        print('in GroupInviteView')
         group = self.get_group()
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)

@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core import mail
+from django.core.cache import cache
 from django.db import IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -2930,6 +2932,8 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
         self.assertEqual(header.status_code, 401)
         self.assertEqual(body.status_code, 401)
 
+    # the actual tests from here onwards
+
     def test_control_the_token_itself_is_valid(self):
         """the read endpoint accepts this token: the 401s below reject a
         *working* credential, not a dead one"""
@@ -2994,6 +2998,7 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
         self.assert_token_grants_nothing('post', url)
 
 
+@override_settings(EMAIL_BACKEND='anymail.backends.test.EmailBackend')
 class GroupInviteCreateTest(GroupExpenseViewTestBase):
     """creating and rotating group invites"""
 
@@ -3066,3 +3071,239 @@ class GroupInviteCreateTest(GroupExpenseViewTestBase):
         response = self.invite('new@gmail.com')
         self.assertEqual(response.status_code, 404)
         self.assertEqual(GroupInvite.objects.count(), 0)
+
+    def test_invite_mail_carries_the_working_link(self):
+        """the mailed link is the whole credential: the token in the
+        mail body must be the same one the endpoint returned"""
+        response = self.invite('new@gmail.com')
+        self.assertEqual(len(mail.outbox), 1)
+        message = mail.outbox[0]
+        self.assertEqual(message.to, ['new@gmail.com'])
+        self.assertEqual(message.subject, settings.INVITE_EMAIL_SUBJECT)
+        link = '{fe_url}/invite/{token}'.format(
+            fe_url=settings.FRONTEND_URL, token=response.data['token'])
+        self.assertIn(link, message.body)
+
+    def test_invite_survives_a_mail_outage(self):
+        """mail failure is logged, not raised — the invite row must
+        survive even when sending blows up"""
+        with patch('split.views.send_mail', side_effect=Exception('smtp down')):
+            response = self.invite('new@gmail.com')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(GroupInvite.objects.count(), 1)
+
+    @patch('rest_framework.throttling.ScopedRateThrottle.get_rate')
+    def test_second_invite_throttled(self, mock):
+        cache.clear()
+        mock.return_value = '1/day'
+        self.assertEqual(self.invite('a@gmail.com').status_code, 201)
+        self.assertEqual(self.invite('b@gmail.com').status_code, 429)
+
+    def test_rotation_resets_expiry(self):
+        self.invite('new@gmail.com')
+        GroupInvite.objects.update(expires_at=timezone.now() - timedelta(days=1))
+        response = self.invite('new@gmail.com')
+        self.assertEqual(response.status_code, 201)
+        invite = GroupInvite.objects.get()
+        expected = timezone.now() + timedelta(seconds=settings.INVITE_TIMEOUT)
+        self.assertLess(abs((invite.expires_at - expected).total_seconds()), 5)
+
+    def test_rotation_keeps_the_original_inviter(self):
+        """invited_by records who issued the invite; a resend by
+        another member must not rewrite that history"""
+        self.invite('new@gmail.com')
+        self.client.force_authenticate(user=self.friend)
+        self.invite('new@gmail.com')
+        self.assertEqual(GroupInvite.objects.get().invited_by, self.user)
+
+    def test_missing_email_400(self):
+        response = self.client.post(self.url, {}, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_unauthenticated_401(self):
+        client = APIClient()
+        response = client.post(self.url, {'email': 'new@gmail.com'}, format='json')
+        self.assertEqual(response.status_code, 401)
+
+    def test_unverified_403(self):
+        self.client.force_authenticate(user=self.user)  # sets is_verified=True
+        self.user.is_verified = False
+        self.user.save(update_fields=['is_verified'])
+        self.assertEqual(self.invite('new@gmail.com').status_code, 403)
+
+    def test_left_member_caller_404(self):
+        left = make_user('left@gmail.com', 'Left')
+        GroupMember.objects.create(
+            group=self.group, user=left, status=GroupMember.Status.LEFT)
+        self.client.force_authenticate(user=left)
+        self.assertEqual(self.invite('new@gmail.com').status_code, 404)
+
+    def test_get_not_allowed_405(self):
+        self.assertEqual(self.client.get(self.url).status_code, 405)
+
+
+class AcceptInvitationTest(GroupExpenseViewTestBase):
+    """accepting group invites"""
+
+    def setUp(self):
+        super().setUp()
+        self.raw = self.client.post(
+            reverse('split:group-invite', kwargs={'group_id': self.group.id}),
+            {'email': 'novia@gmail.com'}, format='json').data['token']
+        self.invite = GroupInvite.objects.get()
+
+    def accept(self, token=None):
+        return self.client.post(
+            reverse('split:accept-invitation', kwargs={'token': token or self.raw}))
+
+    def test_accept_joins_the_holder_not_the_invited_email(self):
+        """the link is the whole credential: sari (self.outsider) has no relation to
+        novia@gmail.com, but she can join using novia's token. 
+        Pinned on purpose, so an accidental re-tightening fails here"""
+        self.client.force_authenticate(user=self.outsider)
+        response = self.accept()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['group'], self.group.id)
+        member = GroupMember.objects.get(group=self.group, user=self.outsider)
+        self.assertEqual(member.status, GroupMember.Status.ACTIVE)
+        self.invite.refresh_from_db()
+        self.assertIsNotNone(self.invite.accepted_at)
+
+    def test_second_accept_410(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.accept().status_code, 200)
+        second = self.accept()
+        self.assertEqual(second.status_code, 410)
+        self.assertEqual(second.data['detail'], 'invite already used')
+        self.assertEqual(
+            GroupMember.objects.filter(group=self.group, user=self.outsider).count(), 1)
+
+    def test_expired_invite_410(self):
+        GroupInvite.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.client.force_authenticate(user=self.outsider)
+        response = self.accept()
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.data['detail'], 'invite expired')
+        self.assertFalse(
+            GroupMember.objects.filter(group=self.group, user=self.outsider).exists())
+        self.invite.refresh_from_db()
+        self.assertIsNone(self.invite.accepted_at)
+
+    def test_garbage_token_404(self):
+        self.assertEqual(self.accept(token='garbage').status_code, 404)
+
+    def test_rejoin_reactivates_the_same_row(self):
+        left = make_user('left@gmail.com', 'Left')
+        member = GroupMember.objects.create(
+            group=self.group, user=left,
+            status=GroupMember.Status.LEFT, left_at=timezone.now())
+        joined_at_before = member.joined_at
+        raw = self.client.post(
+            reverse('split:group-invite', kwargs={'group_id': self.group.id}),
+            {'email': 'left@gmail.com'}, format='json').data['token']
+        self.client.force_authenticate(user=left)
+        self.assertEqual(
+            self.client.post(reverse('split:accept-invitation',
+                                     kwargs={'token': raw})).status_code, 200)
+        member.refresh_from_db()
+        self.assertEqual(member.status, GroupMember.Status.ACTIVE)
+        self.assertIsNone(member.left_at)
+        # same row, original join date: history stays continuous
+        self.assertEqual(member.joined_at, joined_at_before)
+        self.assertEqual(GroupMember.objects.filter(group=self.group, user=left).count(), 1)
+
+    def test_already_active_member_is_idempotent(self):
+        """self.user is already an active member of this group; the
+        invite is still consumed, no second row appears"""
+        count = self.group.members.count()
+        response = self.accept()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.group.members.count(), count)
+        self.invite.refresh_from_db()
+        self.assertIsNotNone(self.invite.accepted_at)
+
+    def test_accept_moves_no_balances(self):
+        """the ledger no-op: joining changes no numbers. The newcomer
+        appears in the balance dict (zero-expense members are listed
+        by design), so compare per existing member"""
+        self.post()  # one expense with shares, so balances are non-empty
+        before = group_balances(self.group)
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.accept().status_code, 200)
+        after = group_balances(self.group)
+        for member_id, balances in before.items():
+            self.assertEqual(after[member_id], balances)
+        newcomer = GroupMember.objects.get(group=self.group, user=self.outsider)
+        self.assertEqual(after[newcomer.id], {})
+
+    def test_unauthenticated_401(self):
+        client = APIClient()
+        response = client.post(
+            reverse('split:accept-invitation', kwargs={'token': self.raw}))
+        self.assertEqual(response.status_code, 401)
+
+    def test_unverified_403(self):
+        stranger = make_user('stranger@gmail.com')
+        self.client.force_authenticate(user=stranger)  # sets is_verified=True
+        stranger.is_verified = False
+        stranger.save(update_fields=['is_verified'])
+        self.assertEqual(self.accept().status_code, 403)
+
+    def test_rotated_away_token_404(self):
+        """the previous link dies: rotation replaced the hash, so the
+        pre-rotation token matches no row at all"""
+        self.client.post(
+            reverse('split:group-invite', kwargs={'group_id': self.group.id}),
+            {'email': self.invite.email}, format='json')  # rotate
+        self.client.force_authenticate(user=self.outsider)
+        response = self.accept(token=self.raw)
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(
+            GroupMember.objects.filter(group=self.group, user=self.outsider).exists())
+
+    def test_used_wins_over_expired(self):
+        """a consumed invite that has also gone stale reports as used:
+        the accepted_at check runs first"""
+        self.client.force_authenticate(user=self.outsider)
+        self.accept()
+        GroupInvite.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        response = self.accept()
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.data['detail'], 'invite already used')
+
+
+class GroupInviteConstraintTest(TestCase):
+    """unique_group_email_pending at the model level: the constraint
+    the view's rotate-or-create leans on"""
+
+    def setUp(self):
+        self.user = make_user("dewi@gmail.com", "Dewi")
+        self.group = ExpenseGroup.objects.create(
+            name="Trip", currency="EUR", created_by=self.user)
+        self.other_group = ExpenseGroup.objects.create(
+            name="Flat", currency="IDR", created_by=self.user)
+        self.invite = GroupInvite.objects.create(
+            group=self.group, email='new@gmail.com', invited_by=self.user,
+            token_hash='a' * 64,
+            expires_at=timezone.now() + timedelta(seconds=604800))
+
+    def test_second_pending_row_same_group_email_rejected(self):
+        with self.assertRaises(IntegrityError):
+            GroupInvite.objects.create(
+                group=self.group, email='new@gmail.com', invited_by=self.user,
+                token_hash='b' * 64,
+                expires_at=timezone.now() + timedelta(seconds=1))
+
+    def test_same_email_pending_in_another_group_is_fine(self):
+        GroupInvite.objects.create(
+            group=self.other_group, email='new@gmail.com', invited_by=self.user,
+            token_hash='c' * 64,
+            expires_at=timezone.now() + timedelta(seconds=1))
+
+    def test_new_row_after_acceptance_is_fine(self):
+        self.invite.accepted_at = timezone.now()
+        self.invite.save(update_fields=['accepted_at'])
+        GroupInvite.objects.create(
+            group=self.group, email='new@gmail.com', invited_by=self.user,
+            token_hash='d' * 64,
+            expires_at=timezone.now() + timedelta(seconds=1))
