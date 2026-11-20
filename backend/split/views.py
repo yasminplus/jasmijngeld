@@ -225,6 +225,49 @@ class SettlementListCreateView(GroupURLView, ListCreateAPIView):
             currency=serializer.validated_data.get('currency') or group.currency)
 
 
+class GroupLeaveView(GroupURLView):
+    """
+    leave a group: POST groups/<gid>/leave/, no body.
+
+    The shared visibility rule is also the target lookup: 
+    get_group() matches the caller's own active member row 
+    (unique_group_user guarantees exactly one), so nobody can leave 
+    for anyone else, and a ghost row (user=null) can never match. 
+    Blocked with 400 while any per-currency balance is non-zero, 
+    settlements included; 204 on success. 
+    Unlike accept-invite there is no new information to convey.
+
+    Leaving as the last active real member archives the group: nobody 
+    can pass get_group() anymore, so archived_at marks the invariant 
+    "zero active real members". Ghosts view tokens keep serving.
+    """
+
+    def post(self, request, *args, **kwargs):
+        group = self.get_group()
+        member = group.members.get(user=request.user)
+        # read-time check, not a lock: an expense logged in the same
+        # instant can slip past — the Σ=0 invariant doesn't depend on
+        # member status, so a LEFT member's history just keeps counting
+        outstanding = {currency: amount
+                       for currency, amount in group_balances(group)[member.id].items()
+                       if amount != 0}
+        if outstanding:
+            return Response(
+                {'detail': 'cannot leave with an outstanding balance',
+                 'balances': outstanding},
+                status=status.HTTP_400_BAD_REQUEST)
+        member.status = GroupMember.Status.LEFT
+        member.left_at = timezone.now()
+        member.save(update_fields=['status', 'left_at'])
+        # the leaver is already LEFT, so this counts everyone else;
+        # same read-time tolerance as the guard above
+        if not group.members.filter(
+                user__isnull=False, status=GroupMember.Status.ACTIVE).exists():
+            group.archived_at = timezone.now()
+            group.save(update_fields=['archived_at'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class GhostMemberCreateView(GroupURLView, CreateAPIView):
     """
     add a ghost member to the group: {"display_name": "Mom"}.
@@ -290,7 +333,8 @@ class GhostGroupView(APIView):
     Snapshot: viewer, group (members ride along), expenses,
     settlements, balances, transfers — the full group, not the ghost's
     slice. The token scopes the group; relevance is the frontend's
-    job, via viewer.
+    job, via viewer. Archived groups (last member left) still serve:
+    the token outlives the group's active membership, on purpose.
     """
     permission_classes = (AllowAny,)
     throttle_classes = (ScopedRateThrottle,)
@@ -388,8 +432,8 @@ class AcceptInvitationView(APIView):
     """
     accept a group invite: POST invites/<token>/accept, no body.
 
-    Logged-in and email-verified; the token is the credential —
-    whoever holds a valid link joins, with no relation to the
+    Logged-in and email-verified; the token is the credential.
+    Whoever holds a valid link joins, with no relation to the
     invited email required (see GroupInvite). Unknown token → 404;
     used or expired invite → 410 — distinguishable from a garbage
     token on purpose, so an honest holder knows to ask for a
@@ -398,7 +442,8 @@ class AcceptInvitationView(APIView):
     One transaction decides the member outcome: no row → create;
     LEFT row → reactivate the same row (join date and history stay
     continuous); already active → idempotent success. Every success
-    consumes the invite; the response carries the group id, enough
+    consumes the invite and revives a group archived by
+    last-member-leave; the response carries the group id, enough
     for the frontend to redirect into the group.
     """
 
@@ -427,5 +472,13 @@ class AcceptInvitationView(APIView):
                 member.left_at = None
                 member.status = GroupMember.Status.ACTIVE
                 member.save(update_fields=['left_at', 'status'])
+
+            # a group archived by last-member-leave comes back to life
+            # here: a still-pending invite is the only path back into 
+            # the group, as minting new ones needs an active member. 
+            # Keeps the invariant: archived_at set ⟺ zero active real members
+            if invite.group.archived_at:
+                invite.group.archived_at = None
+                invite.group.save(update_fields=['archived_at'])
         
         return Response({'group': invite.group_id})

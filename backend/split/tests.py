@@ -2875,8 +2875,9 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
     View token anchor test: 
     a view token reads exactly one URL and grants nothing anywhere else. 
     Every write endpoint in the app — group create, 
-    expense create/PUT/PATCH/DELETE, settlement create,
-    ghost member create, and token generation itself — must reject it
+    expense create/PUT/PATCH/DELETE, settlement create, leave,
+    ghost member create, invite create/accept,
+    and token generation itself — must reject it
     however it travels, either via Authorization header or body field. 
     Explicitly test that the token is rejected on every write
     endpoint, don't rely on the frontend hiding the button.
@@ -2995,6 +2996,21 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
         a token-holder would most plausibly probe"""
         url = reverse('split:view-token-generate',
                       kwargs={'group_id': self.group.id, 'member_id': self.m_ghost.id})
+        self.assert_token_grants_nothing('post', url)
+
+    def test_leave_group_not_allowed(self):
+        """leaving is a member-only write"""
+        url = reverse('split:group-leave', kwargs={'group_id': self.group.id})
+        self.assert_token_grants_nothing('post', url)
+
+    def test_create_invite_not_allowed(self):
+        """inviting sends mail. It's cost-bearing and member-only"""
+        url = reverse('split:group-invite', kwargs={'group_id': self.group.id})
+        self.assert_token_grants_nothing('post', url, {'email': 'someone@gmail.com'})
+
+    def test_accept_invite_not_allowed(self):
+        """accepting an invite with a view token as the credential"""
+        url = reverse('split:accept-invitation', kwargs={'token': self.raw_token})
         self.assert_token_grants_nothing('post', url)
 
 
@@ -3307,3 +3323,277 @@ class GroupInviteConstraintTest(TestCase):
             group=self.group, email='new@gmail.com', invited_by=self.user,
             token_hash='d' * 64,
             expires_at=timezone.now() + timedelta(seconds=1))
+
+
+class LeaveGroupTest(GroupExpenseViewTestBase):
+    """leaving a group and the outstanding-balance guard"""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse('split:group-leave', kwargs={'group_id': self.group.id})
+
+    def make_expense(self, payer, participants, amount='90.00', **kwargs):
+        """expense with equal shares, the way the create view builds them"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=payer, logged_by=self.user,
+            amount=Decimal(amount), date=date(2026, 10, 20),
+            description="Dinner", **kwargs)
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+        return expense
+
+    def settle(self, from_member, to_member, amount, currency='EUR'):
+        return Settlement.objects.create(
+            group=self.group, from_member=from_member, to_member=to_member,
+            amount=Decimal(amount), currency=currency, date=date(2026, 10, 21),
+            logged_by=self.user)
+
+    # the actual tests from here onwards
+
+    def test_zero_balance_leaves(self):
+        """a member with an empty balance dict leaves: 204, LEFT, left_at
+        set, and the group disappears from their list"""
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 204)
+        self.m_user.refresh_from_db()
+        self.assertEqual(self.m_user.status, GroupMember.Status.LEFT)
+        self.assertIsNotNone(self.m_user.left_at)
+        listing = self.client.get(reverse('split:group-listcreate'))
+        self.assertEqual([g['id'] for g in listing.data['results']], [])
+
+    def test_owing_blocks_leave(self):
+        """a negative balance blocks: 400, the body carries exactly the
+        outstanding per-currency amounts, and the member stays ACTIVE"""
+        self.make_expense(self.m_friend, [self.m_user, self.m_friend], '90.00')
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['detail'],
+                         'cannot leave with an outstanding balance')
+        self.assertEqual(response.data['balances'], {'EUR': Decimal('-45.00')})
+        self.m_user.refresh_from_db()
+        self.assertEqual(self.m_user.status, GroupMember.Status.ACTIVE)
+        self.assertIsNone(self.m_user.left_at)
+
+    def test_being_owed_blocks_leave(self):
+        """a positive balance blocks too: money is owed *to* the leaver"""
+        self.make_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['balances'], {'EUR': Decimal('45.00')})
+
+    def test_settled_up_leaves(self):
+        """settlements count toward the guard: the payer of a fully
+        repaid expense can leave"""
+        self.make_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        self.settle(self.m_friend, self.m_user, '45.00')
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+
+    def test_settlement_only_blocks_leave(self):
+        """a settlement alone can be the debt: no expenses anywhere, the
+        leaver sent 45.00 and is still owed it — blocked. Pins the
+        blocking direction of "settlements included"; the settled-up
+        test above pins the unblocking one"""
+        self.settle(self.m_user, self.m_friend, '45.00')
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['balances'], {'EUR': Decimal('45.00')})
+
+    def test_soft_deleted_expense_unblocks_leave(self):
+        """the guard reads the same live rows as balances: soft-deleting
+        the expense that caused the block reopens the door"""
+        expense = self.make_expense(self.m_friend, [self.m_user, self.m_friend], '90.00')
+        self.assertEqual(self.client.post(self.url).status_code, 400)
+        expense.deleted_at = timezone.now()
+        expense.save(update_fields=['deleted_at'])
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+
+    def test_nonzero_in_one_currency_blocks(self):
+        """an outstanding IDR debt blocks even though the EUR key sits at
+        exactly 0.00, and the 400 body carries only the outstanding ones"""
+        self.make_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        self.settle(self.m_friend, self.m_user, '45.00')
+        self.make_expense(self.m_friend, [self.m_user, self.m_friend],
+                          '150000.00', currency='IDR')
+        # the zero EUR key is real, so the block genuinely ignored it
+        self.assertEqual(group_balances(self.group)[self.m_user.id],
+                         {'EUR': Decimal('0'), 'IDR': Decimal('-75000')})
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['balances'], {'IDR': Decimal('-75000.00')})
+
+    def test_leave_moves_no_balances(self):
+        """ledger no-op: leaving touches no numbers, and the LEFT member
+        keeps their key and empty dict"""
+        self.make_expense(self.m_friend, [self.m_friend, self.m_ghost], '90.00')
+        before = group_balances(self.group)
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.assertEqual(group_balances(self.group), before)
+        self.assertEqual(group_balances(self.group)[self.m_user.id], {})
+
+    def test_second_leave_404(self):
+        """the visibility rule: a LEFT caller no longer matches get_group"""
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.assertEqual(self.client.post(self.url).status_code, 404)
+
+    def test_non_member_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.post(self.url).status_code, 404)
+
+    def test_unauthenticated_401(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.post(self.url).status_code, 401)
+
+    def test_unverified_403(self):
+        self.client.force_authenticate(user=self.user)  # sets is_verified=True
+        self.user.is_verified = False
+        self.user.save(update_fields=['is_verified'])
+        self.assertEqual(self.client.post(self.url).status_code, 403)
+
+    def test_get_not_allowed_405(self):
+        self.assertEqual(self.client.get(self.url).status_code, 405)
+
+    def test_rejoin_loop_through_invite(self):
+        """leave -> re-invite -> accept reactivates the same row: the loop
+        that is already built, pinned end to end through real endpoints"""
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        # the leaver is no longer active, so the re-invite must come from
+        # another active member — that's the rejoin path by design
+        self.client.force_authenticate(user=self.friend)
+        raw = self.client.post(
+            reverse('split:group-invite', kwargs={'group_id': self.group.id}),
+            {'email': 'dewi@gmail.com'}, format='json').data['token']
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(self.client.post(
+            reverse('split:accept-invitation', kwargs={'token': raw})).status_code, 200)
+        self.m_user.refresh_from_db()
+        self.assertEqual(self.m_user.status, GroupMember.Status.ACTIVE)
+        self.assertIsNone(self.m_user.left_at)
+
+    # --- leaving as the last active real member ----------------------
+    # decision: allowed, and it archives the group. archived_at marks
+    # "zero active real members". Blocking was rejected: with no
+    # archive/delete-group endpoint it would trap the last member
+
+    def solo_group(self):
+        """a group where the caller is the only real member, plus a
+        ghost: ghosts neither block the leave nor count as remaining"""
+        group = ExpenseGroup.objects.create(
+            name="Solo", currency="EUR", created_by=self.user)
+        GroupMember.objects.create(group=group, user=self.user)
+        GroupMember.objects.create(group=group, display_name="Mom")
+        return group
+
+    def test_last_real_member_leave_archives_group(self):
+        group = self.solo_group()
+        response = self.client.post(
+            reverse('split:group-leave', kwargs={'group_id': group.id}))
+        self.assertEqual(response.status_code, 204)
+        group.refresh_from_db()
+        self.assertIsNotNone(group.archived_at)
+        member = group.members.get(user=self.user)
+        self.assertEqual(member.status, GroupMember.Status.LEFT)
+
+    def test_leave_with_another_real_member_doesnt_archive(self):
+        """m_friend stays active in self.group, so no archive"""
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.group.refresh_from_db()
+        self.assertIsNone(self.group.archived_at)
+
+    def test_archived_group_still_serves_ghost_snapshot(self):
+        """pinned policy: the ghost link outlives the group's active
+        membership — rotating a token needs a real member, reading
+        doesn't. Revisit if a manual archive endpoint ever arrives"""
+        group = self.solo_group()
+        ghost = group.members.get(user__isnull=True)
+        raw, token_hash = generate_token()
+        ghost.view_token_hash = token_hash
+        ghost.view_token_created_at = timezone.now()
+        ghost.save(update_fields=['view_token_hash', 'view_token_created_at'])
+        self.assertEqual(self.client.post(
+            reverse('split:group-leave', kwargs={'group_id': group.id})).status_code, 204)
+        self.client.force_authenticate(user=None)
+        response = self.client.get(
+            reverse('split:ghost-view', kwargs={'token': raw}))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['group']['id'], group.id)
+        # the snapshot is honest about the group's state
+        self.assertIsNotNone(response.data['group']['archived_at'])
+
+    def test_pending_invite_accept_unarchives(self):
+        """the only path back into an archived group: an invite minted
+        before the leave, accepted within its window — the group comes
+        back to life together with the member"""
+        group = self.solo_group()
+        raw = self.client.post(
+            reverse('split:group-invite', kwargs={'group_id': group.id}),
+            {'email': 'putra@gmail.com'}, format='json').data['token']
+        self.assertEqual(self.client.post(
+            reverse('split:group-leave', kwargs={'group_id': group.id})).status_code, 204)
+        group.refresh_from_db()
+        self.assertIsNotNone(group.archived_at)
+        self.client.force_authenticate(user=self.friend)
+        response = self.client.post(
+            reverse('split:accept-invitation', kwargs={'token': raw}))
+        self.assertEqual(response.status_code, 200)
+        group.refresh_from_db()
+        self.assertIsNone(group.archived_at)
+        member = group.members.get(user=self.friend)
+        self.assertEqual(member.status, GroupMember.Status.ACTIVE)
+
+    def test_reactivation_revives_archived_group(self):
+        """the other member outcome: a LEFT row accepting into an
+        archived group reactivates and revives it — the unarchive tail
+        runs on both branches, this pins the reactivation one. Ending
+        with a fresh leave re-archives, so revival isn't one-way"""
+        # friend leaves while the caller still keeps the group live
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.m_friend.refresh_from_db()
+        self.assertEqual(self.m_friend.status, GroupMember.Status.LEFT)
+        self.assertIsNotNone(self.m_friend.left_at)
+        joined_at_before = self.m_friend.joined_at
+
+        # caller invites the leaver, then leaves as the last member
+        self.client.force_authenticate(user=self.user)
+        raw = self.client.post(
+            reverse('split:group-invite', kwargs={'group_id': self.group.id}),
+            {'email': 'putra@gmail.com'}, format='json').data['token']
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.group.refresh_from_db()
+        self.assertIsNotNone(self.group.archived_at)
+        archived_first = self.group.archived_at
+
+        # the LEFT row comes back to life together with the group
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.client.post(
+            reverse('split:accept-invitation', kwargs={'token': raw})).status_code, 200)
+        self.m_friend.refresh_from_db()
+        self.assertEqual(self.m_friend.status, GroupMember.Status.ACTIVE)
+        self.assertIsNone(self.m_friend.left_at)
+        # same row, original join date
+        self.assertEqual(self.m_friend.joined_at, joined_at_before)
+        self.assertEqual(
+            self.group.members.filter(user=self.friend).count(), 1)
+        self.group.refresh_from_db()
+        self.assertIsNone(self.group.archived_at)
+
+        # full cycle: leaving as the last member again re-archives
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.group.refresh_from_db()
+        self.assertIsNotNone(self.group.archived_at)
+        self.assertGreater(self.group.archived_at, archived_first)
+
+    def test_two_real_members_leaving_in_turn_archives_at_the_second(self):
+        """the realistic two-person story: the first leave has someone
+        to hand the group to, the second doesn't"""
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.group.refresh_from_db()
+        self.assertIsNone(self.group.archived_at)
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(self.client.post(self.url).status_code, 204)
+        self.group.refresh_from_db()
+        self.assertIsNotNone(self.group.archived_at)
