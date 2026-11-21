@@ -1,9 +1,20 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
+from uuid import uuid4
 
 from expenses.models import ExpenseCategory
 from users.models import User
+
+
+def receipt_upload_path(instance, filename):
+    """
+    receipts/group_<id>/expense_<id>/<uuid>.<ext> for an expense receipt:
+    everything but the (serializer-validated) extension is minted
+    server-side; the client filename never reaches disk.
+    """
+    ext = filename.rsplit('.', 1)[-1].lower()
+    return f'receipts/group_{instance.group_id}/expense_{instance.id}/{uuid4()}.{ext}'
 
 
 class ExpenseGroup(models.Model):
@@ -73,6 +84,9 @@ class GroupExpense(models.Model):
     # (an amount-only PATCH re-splits equally, but must 400 on an exact split)
     split_mode = models.CharField(max_length=10, choices=SplitMode.choices,
                                   default=SplitMode.EQUAL)
+    # one receipt image per expense (jpg/jpeg/png/webp, 8 MB cap, enforced
+    # by the upload serializer); kept on soft delete and on mode switches
+    receipt = models.FileField(null=True, blank=True, upload_to=receipt_upload_path)
     logged_by = models.ForeignKey(User, on_delete=models.RESTRICT, related_name="logged_group_expenses")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
