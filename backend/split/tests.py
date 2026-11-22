@@ -3,11 +3,15 @@ from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from unittest.mock import patch
+import os
+import shutil
+import tempfile
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -1472,6 +1476,261 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
             self.m_user.id: {'EUR': Decimal('50.00')},
             self.m_friend.id: {'EUR': Decimal('-50.00')},
             self.m_ghost.id: {}})
+
+
+class ReceiptViewTest(GroupExpenseViewTestBase):
+    """
+    receipt upload/download/delete on one expense. MEDIA_ROOT points at
+    a throwaway directory for the whole class, so no test file ever
+    lands in the repo's media/ directory.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()    # must first call super
+        cls.media_root = tempfile.mkdtemp()     # create throwaway directory
+        # for cleanup: promise to remove the throwaway dir
+        cls.addClassCleanup(shutil.rmtree, cls.media_root, ignore_errors=True)
+        cls.enterClassContext(override_settings(MEDIA_ROOT=cls.media_root))
+
+    def setUp(self):
+        super().setUp()
+        self.expense = GroupExpense.objects.create(
+            group=self.group, payer=self.m_user, logged_by=self.user,
+            amount=Decimal('90.00'), date=date(2026, 10, 20), description="Dinner")
+        self.url = reverse('split:expense-receipt',
+                           kwargs={'group_id': self.group.id, 'id': self.expense.id})
+
+    def upload(self, name='receipt.jpg', content=b'jpeg-bytes'):
+        return self.client.post(
+            self.url, {'file': SimpleUploadedFile(name, content)},
+            format='multipart')
+
+    def disk_path(self):
+        """absolute path of the expense's stored receipt file"""
+        return os.path.join(settings.MEDIA_ROOT, self.expense.receipt.name)
+
+    # the actual tests from here onwards
+
+    def test_upload_stores_file_and_sets_field(self):
+        # the expense is EQUAL-split: receipts are allowed on any mode
+        response = self.upload()
+        self.assertEqual(response.status_code, 201)
+        self.expense.refresh_from_db()
+        self.assertTrue(self.expense.receipt)
+        name = self.expense.receipt.name
+        self.assertTrue(name.startswith(
+            f'receipts/group_{self.group.id}/expense_{self.expense.id}/'))
+        self.assertTrue(name.endswith('.jpg'))
+        self.assertTrue(os.path.exists(os.path.join(settings.MEDIA_ROOT, name)))
+
+    def test_upload_accepts_every_allowed_extension(self):
+        # only jpg was exercised by the other happy paths; the whitelist
+        # also admits jpeg, png and webp, and each replaces the last
+        for name in ('receipt.jpeg', 'receipt.png', 'receipt.webp'):
+            response = self.upload(name=name)
+            self.assertEqual(response.status_code, 201, name)
+        self.expense.refresh_from_db()
+        self.assertTrue(self.expense.receipt.name.endswith('.webp'))
+
+    def test_upload_lowercases_the_extension(self):
+        # phones often send uppercase names: .JPG passes the whitelist
+        # (FileExtensionValidator lowercases) and stores as .jpg
+        # (receipt_upload_path lowercases)
+        response = self.upload(name='receipt.JPG')
+        self.assertEqual(response.status_code, 201)
+        self.expense.refresh_from_db()
+        self.assertTrue(self.expense.receipt.name.endswith('.jpg'))
+
+    def test_client_filename_never_reaches_disk(self):
+        # pins the safety claim on receipt_upload_path: only the
+        # validated suffix survives, so a hostile name cannot escape
+        # the expense's receipt directory
+        response = self.upload(name='../../escape.jpg')
+        self.assertEqual(response.status_code, 201)
+        self.expense.refresh_from_db()
+        name = self.expense.receipt.name
+        self.assertTrue(name.startswith(
+            f'receipts/group_{self.group.id}/expense_{self.expense.id}/'))
+        self.assertNotIn('..', name)
+        self.assertNotIn('escape', name)
+
+    def test_reupload_replaces_the_old_file(self):
+        self.upload(name='first.jpg', content=b'first')
+        self.expense.refresh_from_db()
+        old_path = self.disk_path()
+
+        response = self.upload(name='second.png', content=b'second')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertFalse(os.path.exists(old_path))
+        self.expense.refresh_from_db()
+        self.assertTrue(self.expense.receipt.name.endswith('.png'))
+        with open(self.disk_path(), 'rb') as f:
+            self.assertEqual(f.read(), b'second')
+
+    def test_upload_rejects_disallowed_extensions(self):
+        for name in ('receipt.heic', 'receipt.gif', 'receipt.pdf'):
+            response = self.upload(name=name)
+            self.assertEqual(response.status_code, 400, name)
+            self.assertIn('file', response.data)
+        self.expense.refresh_from_db()
+        self.assertFalse(self.expense.receipt)
+
+    def test_upload_rejects_files_over_8mb(self):
+        response = self.upload(content=b'x' * (8 * 1024 * 1024 + 1))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('file', response.data)
+        self.expense.refresh_from_db()
+        self.assertFalse(self.expense.receipt)
+
+    def test_upload_without_file_part_is_400(self):
+        # the basic required-field contract: multipart body with no
+        # file key at all
+        response = self.client.post(self.url, {}, format='multipart')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('file', response.data)
+        self.expense.refresh_from_db()
+        self.assertFalse(self.expense.receipt)
+
+    def test_upload_accepts_exactly_8mb(self):
+        # the size check is a strict >, so the boundary itself passes;
+        # only the rejected side (8MB + 1) was pinned before
+        response = self.upload(content=b'x' * (8 * 1024 * 1024))
+        self.assertEqual(response.status_code, 201)
+        self.expense.refresh_from_db()
+        self.assertTrue(self.expense.receipt)
+
+    def test_upload_rejects_empty_file(self):
+        # allow_empty_file=False on the serializer: a 0-byte upload is
+        # broken data, not a receipt
+        response = self.upload(content=b'')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('file', response.data)
+        self.expense.refresh_from_db()
+        self.assertFalse(self.expense.receipt)
+
+    def test_delete_removes_file_and_field(self):
+        self.upload()
+        self.expense.refresh_from_db()
+        path = self.disk_path()
+
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(os.path.exists(path))
+        self.expense.refresh_from_db()
+        self.assertFalse(self.expense.receipt)
+
+    def test_delete_without_receipt_is_404(self):
+        self.assertEqual(self.client.delete(self.url).status_code, 404)
+
+    def test_download_streams_the_stored_bytes(self):
+        self.upload(name='receipt.jpg', content=b'jpeg-bytes')
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(b''.join(response.streaming_content), b'jpeg-bytes')
+        self.assertEqual(response['Content-Type'], 'image/jpeg')
+
+    def test_download_content_type_matches_the_extension(self):
+        # FileResponse (a response that sends the file in pieces instead
+        # of all at once) guesses the Content-Type header from the stored
+        # file's ending. Pinned for every format the whitelist admits
+        for name, content_type in (('receipt.jpg', 'image/jpeg'),
+                                   ('receipt.png', 'image/png'),
+                                   ('receipt.webp', 'image/webp')):
+            with self.subTest(name=name):
+                self.upload(name=name)
+                response = self.client.get(self.url)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response['Content-Type'], content_type)
+
+    def test_download_returns_404_when_the_file_is_missing_on_disk(self):
+        # field set but file removed behind Django's back: same answer
+        # as no receipt at all, never a 500
+        self.upload()
+        self.expense.refresh_from_db()
+        os.remove(self.disk_path())
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_delete_repairs_a_field_left_without_a_file(self):
+        # DELETE on the same broken state: FileSystemStorage.delete
+        # ignores a missing file, so the field is cleared and the next
+        # GET is a plain no-receipt 404
+        self.upload()
+        self.expense.refresh_from_db()
+        os.remove(self.disk_path())
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        self.expense.refresh_from_db()
+        self.assertFalse(self.expense.receipt)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_download_without_receipt_is_404(self):
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_soft_deleted_expense_404s_on_all_verbs(self):
+        self.upload()
+        self.expense.deleted_at = timezone.now()
+        self.expense.save(update_fields=['deleted_at'])
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.upload().status_code, 404)
+        self.assertEqual(self.client.delete(self.url).status_code, 404)
+
+    def test_expense_of_another_group_is_404_even_with_its_id(self):
+        other = GroupExpense.objects.create(
+            group=self.other_group, payer=self.m_other, logged_by=self.outsider,
+            amount=Decimal('10.00'), date=date(2026, 10, 20), description="Flat")
+        url = reverse('split:expense-receipt',
+                      kwargs={'group_id': self.group.id, 'id': other.id})
+        response = self.client.post(
+            url, {'file': SimpleUploadedFile('receipt.jpg', b'x')}, format='multipart')
+        self.assertEqual(response.status_code, 404)
+
+    def test_mode_switch_patch_keeps_the_receipt(self):
+        self.upload()
+        url = reverse('split:expense-retrieveupdatedelete',
+                      kwargs={'group_id': self.group.id, 'id': self.expense.id})
+        response = self.client.patch(url, {
+            'split': {'mode': 'EXACT', 'shares': [
+                {'member': self.m_user.id, 'amount': '45.00'},
+                {'member': self.m_friend.id, 'amount': '45.00'}]}}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.expense.refresh_from_db()
+        self.assertTrue(self.expense.receipt)
+        self.assertTrue(os.path.exists(self.disk_path()))
+
+    def test_any_active_member_can_upload_download_delete(self):
+        # receipt management is member-wide, like every other write;
+        # the positive tests all used the expense's logger, so this
+        # pins a different active member instead
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.upload().status_code, 201)
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+
+    def test_non_member_is_404_on_all_verbs(self):
+        self.upload()  # a receipt exists, so GET/DELETE would otherwise work
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.upload().status_code, 404)
+        self.assertEqual(self.client.delete(self.url).status_code, 404)
+
+    def test_unauthenticated_is_401_on_all_verbs(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+        self.assertEqual(self.upload().status_code, 401)
+        self.assertEqual(self.client.delete(self.url).status_code, 401)
+
+    def test_unverified_email_is_403_on_all_verbs(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.friend.is_verified = False
+        self.friend.save()
+        client.force_authenticate(user=self.friend)
+        self.assertEqual(client.get(self.url).status_code, 403)
+        response = client.post(
+            self.url, {'file': SimpleUploadedFile('receipt.jpg', b'x')}, format='multipart')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(client.delete(self.url).status_code, 403)
 
 
 class GroupExpenseExactSplitTest(GroupExpenseViewTestBase):
