@@ -3136,6 +3136,23 @@ class GhostWriteAccessTest(APITestCase):
         self.assertEqual(Settlement.objects.count(), 0)
         self.assertEqual(self.group.members.count(), 2)
 
+    def test_receipt_endpoints_404(self):
+        """upload, download, delete, read: receipts are private group
+        data and the read is cost-bearing, and none of it is reachable
+        when the group has no real member. The model stays mocked so a
+        broken gate fails here instead of phoning the real API"""
+        url = reverse('split:expense-receipt',
+                      kwargs={'group_id': self.group.id, 'id': self.expense.id})
+        read_url = reverse('split:expense-receipt-read',
+                           kwargs={'group_id': self.group.id, 'id': self.expense.id})
+        self.assertEqual(self.client.post(
+            url, {'file': SimpleUploadedFile('receipt.jpg', b'x')},
+            format='multipart').status_code, 404)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+        with patch('split.services.OpenAI'):
+            self.assertEqual(self.client.post(read_url).status_code, 404)
+
 
 class ViewTokenHashTest(SimpleTestCase):
     """pure-function battery for the token hash, in the spirit of
@@ -3377,8 +3394,8 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
     a view token reads exactly one URL and grants nothing anywhere else. 
     Every write endpoint in the app — group create, 
     expense create/PUT/PATCH/DELETE, settlement create, leave,
-    ghost member create, invite create/accept,
-    and token generation itself — must reject it
+    ghost member create, invite create/accept, receipt
+    upload/delete/download/read, and token generation itself — must reject it
     however it travels, either via Authorization header or body field. 
     Explicitly test that the token is rejected on every write
     endpoint, don't rely on the frontend hiding the button.
@@ -3425,12 +3442,13 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
         return reverse('split:expense-retrieveupdatedelete',
                         kwargs={'group_id': self.group.id, 'id': expense.id})
     
-    def assert_token_grants_nothing(self, method, url, payload=None):
-        """both ways a token can travel, same verdict"""
-        header = getattr(self.client, method)(url, payload, format='json',
+    def assert_token_grants_nothing(self, method, url, payload=None, format='json'):
+        """both ways a token can travel, same verdict; multipart for the
+        endpoints whose payload is a file"""
+        header = getattr(self.client, method)(url, payload, format=format,
                                               HTTP_AUTHORIZATION=f'Bearer {self.raw_token}')
         body = getattr(self.client, method)(
-            url, {**(payload or {}), 'view_token': self.raw_token}, format='json')
+            url, {**(payload or {}), 'view_token': self.raw_token}, format=format)
         self.assertEqual(header.status_code, 401)
         self.assertEqual(body.status_code, 401)
 
@@ -3513,6 +3531,35 @@ class GhostViewTokenWriteTest(GroupExpenseViewTestBase):
         """accepting an invite with a view token as the credential"""
         url = reverse('split:accept-invitation', kwargs={'token': self.raw_token})
         self.assert_token_grants_nothing('post', url)
+
+    def test_upload_receipt_not_allowed(self):
+        """replacing a stored file is a write; multipart, because the
+        payload is a file"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend])
+        url = reverse('split:expense-receipt',
+                      kwargs={'group_id': self.group.id, 'id': expense.id})
+        self.assert_token_grants_nothing(
+            'post', url, {'file': SimpleUploadedFile('receipt.jpg', b'x')},
+            format='multipart')
+
+    def test_download_and_delete_receipt_not_allowed(self):
+        """download is private group data, delete is a write: the token
+        reads exactly one URL, and neither of these is it"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend])
+        url = reverse('split:expense-receipt',
+                      kwargs={'group_id': self.group.id, 'id': expense.id})
+        self.assert_token_grants_nothing('get', url)
+        self.assert_token_grants_nothing('delete', url)
+
+    def test_read_receipt_not_allowed(self):
+        """the vision read is cost-bearing: a token must never trigger a
+        model call. The model stays mocked, so a broken auth gate fails
+        this test deterministically instead of phoning the real API"""
+        expense = self.make_expense(self.m_user, [self.m_user, self.m_friend])
+        url = reverse('split:expense-receipt-read',
+                      kwargs={'group_id': self.group.id, 'id': expense.id})
+        with patch('split.services.OpenAI'):
+            self.assert_token_grants_nothing('post', url)
 
 
 @override_settings(EMAIL_BACKEND='anymail.backends.test.EmailBackend')
