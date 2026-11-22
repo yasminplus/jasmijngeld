@@ -1,10 +1,15 @@
+import base64
+import json
+import mimetypes
+
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import Dict, List, NamedTuple, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from django.db.models import Q
 from django.db.models.aggregates import Sum
+from openai import OpenAI
 
 from .models import ExpenseGroup, GroupExpenseShare
 
@@ -326,3 +331,93 @@ def who_owes_whom(balances: Dict[int, Dict[str, Decimal]]) -> List[Transfer]:
                 creditors[j] = (c_id, credit)
 
     return transfers
+
+
+def _money(value) -> str:
+    """2-decimal string from a model-given amount; ValueError when it
+    isn't a non-negative finite number"""
+    try:
+        amount = Decimal(str(value)).quantize(Decimal('0.01'))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError(f"not a valid amount: {value!r}")
+    # is_finite first, like split_equal: NaN passes quantize quietly
+    # (json.loads accepts the non-standard NaN literal) but raises
+    # InvalidOperation on comparison, which is not a ValueError
+    if not amount.is_finite() or amount < 0:
+        raise ValueError(f"not a valid amount: {value!r}")
+    return str(amount)
+
+
+def read_receipt_with_llm(expense) -> dict:
+    """
+    Read an expense's stored receipt image with the vision model and
+    return the itemized prefill: {'items': [{'name', 'amount'}], 'tax',
+    'service', 'total'}. Amounts are 2-decimal strings, tax/service are
+    None when the receipt has no such line, and total is recomputed as
+    Σ items + tax + service — any total the model states is ignored, so
+    the prefill always passes the Σ==amount validator on submit.
+
+    Input: a GroupExpense with a stored receipt. No database writes and
+    no participants: assigning who ate what is the user's job.
+
+    Raises openai.OpenAIError on upstream failure; ValueError (or
+    json.JSONDecodeError) when the model's output isn't the expected JSON.
+    """
+    content_type = mimetypes.guess_type(expense.receipt.name)[0] or 'image/jpeg'
+    base64_image = base64.b64encode(expense.receipt.read()).decode()
+
+    prompt = f'''
+    Read this receipt image and return its line items.
+    Return only a valid JSON object. Do not wrap it in markdown code blocks.
+    Do not include any explanation.
+    The JSON keys:
+    items (a list of objects with keys name (string) and amount (number),
+    one entry per line on the receipt that has a price),
+    tax (number or null), service (number or null).
+    tax and service are the receipt's tax and service charge; null when the
+    receipt shows none. Never put the subtotal, tax, service or total inside
+    items. You cannot know who consumed what: never output participants.
+    A line with a quantity (e.g. "2 x Es teh") is one item: the amount is
+    the line's total, and the quantity goes into the name (e.g. "Es teh x2").
+    Never split such a line into one item per unit.
+    '''
+
+    client = OpenAI(
+        # the SDK default is 600s per attempt with 2 retries: a hanging
+        # upstream would hold this request (and its worker) for minutes.
+        # A timeout raises APITimeoutError, which the view already maps
+        # to the clean 503. Worst case here: 2 x 30s = 60s, the usual
+        # proxy limit.
+        timeout=30, max_retries=1)
+    response = client.responses.create(
+        model="gpt-6-luna",
+        input=[{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": prompt},
+                {"type": "input_image",
+                 "image_url": f"data:{content_type};base64,{base64_image}"},
+            ],
+        }],
+    )
+    parsed = json.loads(response.output_text)
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get('items'), list) \
+            or not parsed['items']:
+        raise ValueError("model output has no items list")
+    items = []
+    for item in parsed['items']:
+        if not isinstance(item, dict) or 'name' not in item or 'amount' not in item:
+            raise ValueError(f"malformed item: {item!r}")
+        items.append({'name': str(item['name']), 'amount': _money(item['amount'])})
+
+    def optional_money(key) -> Optional[str]:
+        value = parsed.get(key)
+        return None if value is None else _money(value)
+
+    tax, service = optional_money('tax'), optional_money('service')
+    total = sum((Decimal(i['amount']) for i in items), Decimal('0'))
+    total += Decimal(tax) if tax is not None else Decimal('0')
+    total += Decimal(service) if service is not None else Decimal('0')
+
+    return {'items': items, 'tax': tax, 'service': service, 'total': str(total)}

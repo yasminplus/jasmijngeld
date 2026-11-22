@@ -159,6 +159,7 @@ REST_FRAMEWORK = {
     'DEFAULT_FILTER_BACKENDS': ['django_filters.rest_framework.DjangoFilterBackend'],
     'DEFAULT_THROTTLE_RATES': {
         'ai_parse': '30/day',
+        'receipt_read': '30/day',
         # ghost view links: anonymous and shareable, so rate-limited
         # under their own scope (ScopedRateThrottle on the view only)
         'view_token': '30/min',

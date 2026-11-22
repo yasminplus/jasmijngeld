@@ -4,7 +4,7 @@ from .views import (
     AcceptInvitationView, ExpenseGroupListCreateView, ExpenseGroupRetrieveView, 
     GhostGroupView, GhostMemberCreateView, GroupExpenseListCreateView,
     GroupExpenseRetrieveUpdateDeleteView, GroupInviteView, GroupLeaveView,
-    ReceiptView, SettlementListCreateView, ViewTokenGenerateView
+    ReceiptReadView, ReceiptView, SettlementListCreateView, ViewTokenGenerateView
 )
 
 app_name = 'split'
@@ -17,6 +17,8 @@ urlpatterns = [
          GroupExpenseRetrieveUpdateDeleteView.as_view(), name="expense-retrieveupdatedelete"),
     path("groups/<int:group_id>/expenses/<int:id>/receipt",
          ReceiptView.as_view(), name="expense-receipt"),
+    path("groups/<int:group_id>/expenses/<int:id>/receipt/read",
+         ReceiptReadView.as_view(), name="expense-receipt-read"),
     path("groups/<int:group_id>/settlements/", SettlementListCreateView.as_view(), name="settlement-listcreate"),
     path("groups/<int:group_id>/invites/", GroupInviteView.as_view(), name="group-invite"),
     path("groups/<int:group_id>/leave/", GroupLeaveView.as_view(), name="group-leave"),

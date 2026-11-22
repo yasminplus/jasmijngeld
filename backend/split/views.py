@@ -1,6 +1,8 @@
+import json
 import logging
 from datetime import timedelta
 
+import openai
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
@@ -24,7 +26,7 @@ from .serializers import (
     ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, 
     GroupInviteSerializer, ReceiptUploadSerializer, SettlementSerializer, 
     TransferSerializer)
-from .services import group_balances, who_owes_whom
+from .services import group_balances, read_receipt_with_llm, who_owes_whom
 from .tokens import generate_token, hash_token
 
 logger = logging.getLogger(__name__)
@@ -257,6 +259,59 @@ class ReceiptView(GroupExpenseView):
             raise Http404
         expense.receipt.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def classify_upstream_error(exc: Exception) -> str:
+    """
+    label an OpenAI SDK exception for the log; mirrors
+    ParseExpenseTextView.classify_upstream in the expenses app
+    """
+    if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError)):
+        return "transient_network"
+    if isinstance(exc, openai.RateLimitError):
+        return "rate_limited"
+    if isinstance(exc, openai.InternalServerError):
+        return "upstream_5xx"
+    if isinstance(exc, openai.AuthenticationError):
+        return "bad_key"
+    if isinstance(exc, openai.BadRequestError):
+        return "bad_request_bug"
+    if isinstance(exc, openai.OpenAIError):
+        return "OpenAIError"
+    return "unknown"
+
+
+class ReceiptReadView(GroupExpenseView):
+    """
+    POST: read the expense's stored receipt image with the vision model
+    and return the itemized prefill (items, tax, service, recomputed
+    total). Pure read of the image: the model never assigns
+    participants and nothing is saved — submitting the prefill is a
+    normal ITEMIZED split through the Σ validator. Cost-bearing, so it
+    carries its own throttle scope; 404 semantics as on ReceiptView.
+    """
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'receipt_read'
+
+    def post(self, request, *args, **kwargs):
+        expense = self.get_object()
+        if not expense.receipt:
+            raise Http404
+        try:
+            prefill = read_receipt_with_llm(expense)
+        except openai.OpenAIError as e:
+            logger.error(e)
+            logger.error("Receipt read failed, kind=%s", classify_upstream_error(e))
+            return Response({'error': 'AI service unavailable'},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except FileNotFoundError:
+            # field set but the file is gone: same answer as no receipt
+            raise Http404
+        except (json.JSONDecodeError, ValueError):
+            return Response({'error': 'Failed to parse AI response'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response(prefill)
 
 
 class SettlementListCreateView(GroupURLView, ListCreateAPIView):

@@ -2,11 +2,14 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+import base64
+import json
 import os
 import shutil
 import tempfile
 
+import openai
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail
@@ -1478,11 +1481,12 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
             self.m_ghost.id: {}})
 
 
-class ReceiptViewTest(GroupExpenseViewTestBase):
+class ReceiptTestBase(GroupExpenseViewTestBase):
     """
-    receipt upload/download/delete on one expense. MEDIA_ROOT points at
-    a throwaway directory for the whole class, so no test file ever
-    lands in the repo's media/ directory.
+    shared by the receipt file tests and the receipt read tests:
+    an EQUAL expense with its receipt URL, upload/disk helpers, and
+    MEDIA_ROOT pointed at a throwaway directory for the whole class,
+    so no test file ever lands in the repo's media/ directory.
     """
 
     @classmethod
@@ -1510,7 +1514,9 @@ class ReceiptViewTest(GroupExpenseViewTestBase):
         """absolute path of the expense's stored receipt file"""
         return os.path.join(settings.MEDIA_ROOT, self.expense.receipt.name)
 
-    # the actual tests from here onwards
+
+class ReceiptViewTest(ReceiptTestBase):
+    """receipt upload/download/delete on one expense"""
 
     def test_upload_stores_file_and_sets_field(self):
         # the expense is EQUAL-split: receipts are allowed on any mode
@@ -1731,6 +1737,242 @@ class ReceiptViewTest(GroupExpenseViewTestBase):
             self.url, {'file': SimpleUploadedFile('receipt.jpg', b'x')}, format='multipart')
         self.assertEqual(response.status_code, 403)
         self.assertEqual(client.delete(self.url).status_code, 403)
+
+
+class ReceiptReadTest(ReceiptTestBase):
+    """
+    the receipt read endpoint: the vision model is always mocked
+    (patch('split.services.OpenAI')), so no test talks to the real API
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.upload()  # the read needs a stored receipt
+        self.read_url = reverse('split:expense-receipt-read',
+                                kwargs={'group_id': self.group.id, 'id': self.expense.id})
+
+    def read(self, payload=None, raw_output=None, upstream_error=None):
+        """
+        we mock the model for the POST read endpoint.
+        payload becomes the model's JSON output, 
+        raw_output is used as the output text as-is,
+        pstream_error is raised instead of answering.
+        Returns (response, mocked client class).
+        """
+        with patch('split.services.OpenAI') as client_cls:
+            create = client_cls.return_value.responses.create
+            if upstream_error is not None:
+                create.side_effect = upstream_error
+            else:
+                model_response = MagicMock()
+                model_response.output_text = (raw_output if raw_output is not None
+                                              else json.dumps(payload))
+                create.return_value = model_response
+            response = self.client.post(self.read_url)
+        return response, client_cls
+
+    def llm_payload(self, **overrides):
+        """a plausible model answer: IDR restaurant lines, numbers not
+        strings, and a stated total that is deliberately wrong"""
+        payload = {
+            'items': [{'name': 'Nasi goreng', 'amount': 37500},
+                      {'name': 'Es teh', 'amount': 8000}],
+            'tax': 910, 'service': 1000, 'total': 999999,
+        }
+        payload.update(overrides)
+        return payload
+    
+    # the actual tests from here onwards
+
+    def test_read_returns_the_itemized_prefill(self):
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {
+            'items': [{'name': 'Nasi goreng', 'amount': '37500.00'},
+                      {'name': 'Es teh', 'amount': '8000.00'}],
+            'tax': '910.00', 'service': '1000.00',
+            # recomputed: the model's stated 999999 is ignored
+            'total': '47410.00'})
+        # the model cannot know who ate what
+        self.assertNotIn('participants', response.data['items'][0])
+
+    def test_read_normalizes_string_amounts(self):
+        payload = {'items': [{'name': 'Kopi', 'amount': '12000'}],
+                   'tax': '550.5'}
+        response, _ = self.read(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['items'][0]['amount'], '12000.00')
+        self.assertEqual(response.data['tax'], '550.50')
+
+    def test_read_without_tax_and_service(self):
+        payload = {'items': [{'name': 'Bakso', 'amount': 25000}]}
+        response, _ = self.read(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data['tax'])
+        self.assertIsNone(response.data['service'])
+        self.assertEqual(response.data['total'], '25000.00')
+
+    def test_quantity_line_stays_one_item_with_the_line_total(self):
+        # contract for quantity lines (e.g. "2 x Es teh"): 
+        # one item, the line's total, quantity in the name.
+        # Never expanded per unit.
+        # A line total may not divide by its quantity to the cent, 
+        # sharing a multi-unit line is what participants are for
+        payload = {'items': [{'name': 'Es teh x2', 'amount': 16000},
+                             {'name': 'Nasi goreng', 'amount': 37500}],
+                   'tax': 1075}
+        response, _ = self.read(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['items'][0],
+                         {'name': 'Es teh x2', 'amount': '16000.00'})
+        self.assertEqual(response.data['total'], '54575.00')
+
+    def test_read_saves_nothing(self):
+        # the prefill is data for the frontend, not a write: 
+        # mode, items and shares are untouched
+        self.read(self.llm_payload())
+        self.expense.refresh_from_db()
+        self.assertEqual(self.expense.split_mode, GroupExpense.SplitMode.EQUAL)
+        self.assertEqual(GroupExpenseItem.objects.count(), 0)
+
+    def test_model_receives_the_image(self):
+        _, client_cls = self.read(self.llm_payload())
+        create = client_cls.return_value.responses.create
+        self.assertEqual(create.call_args.kwargs['model'], 'gpt-6-luna')
+        content = create.call_args.kwargs['input'][0]['content']
+        parts = {part['type']: part for part in content}
+        expected_b64 = base64.b64encode(b'jpeg-bytes').decode()
+        self.assertEqual(parts['input_image']['image_url'],
+                         f'data:image/jpeg;base64,{expected_b64}')
+        self.assertIn('receipt', parts['input_text']['text'].lower())
+
+    def test_upstream_error_is_503(self):
+        response, _ = self.read(upstream_error=openai.OpenAIError('boom'))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data, {'error': 'AI service unavailable'})
+
+    def test_garbage_json_is_500(self):
+        response, _ = self.read(raw_output='not json at all')
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.data, {'error': 'Failed to parse AI response'})
+
+    def test_wrong_shape_is_500(self):
+        # valid JSON that isn't the contract is as useless as no JSON;
+        # None and ['x'] cover top-level JSON that isn't an object
+        for payload in ({'items': 'nope'}, {'tax': 100}, {'items': []},
+                        {'items': [{'name': 'X'}]}, None, ['x']):
+            with self.subTest(payload=payload):
+                response, _ = self.read(payload)
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.data, {'error': 'Failed to parse AI response'})
+
+    def test_nan_amount_is_the_clean_500(self):
+        # json.loads accepts the non-standard NaN literal, and NaN passes
+        # _money's quantize quietly. is_finite is what must catch it
+        response, _ = self.read(
+            payload={'items': [{'name': 'X', 'amount': float('nan')}]})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.data, {'error': 'Failed to parse AI response'})
+
+    def test_negative_amount_is_the_clean_500(self):
+        # receipts can show negative lines (discounts), but items are
+        # positive by constraint: a negative prefill line couldn't be
+        # submitted through itemized mode anyway, so the read refuses it
+        response, _ = self.read(
+            self.llm_payload(items=[{'name': 'Discount', 'amount': -5000}]))
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.data, {'error': 'Failed to parse AI response'})
+
+    def test_unparseable_amount_is_the_clean_500(self):
+        # '37,500' is the comma form common on Indonesian receipts;
+        # both it and plain garbage fail Decimal parsing
+        for amount in ('abc', '37,500'):
+            with self.subTest(amount=amount):
+                response, _ = self.read(
+                    self.llm_payload(items=[{'name': 'X', 'amount': amount}]))
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.data, {'error': 'Failed to parse AI response'})
+
+    def test_zero_tax_is_a_string_not_null(self):
+        # 0 means "the receipt shows a zero tax line", null means "no
+        # such line". Different facts, kept different
+        response, _ = self.read(self.llm_payload(tax=0))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['tax'], '0.00')
+
+    def test_data_url_content_type_matches_the_extension(self):
+        # the base64 prefix carries the stored extension's MIME type;
+        # only image/jpeg was pinned before
+        for name, content_type in (('receipt.png', 'image/png'),
+                                   ('receipt.webp', 'image/webp')):
+            with self.subTest(name=name):
+                self.upload(name=name)
+                _, client_cls = self.read(self.llm_payload())
+                content = client_cls.return_value.responses.create \
+                    .call_args.kwargs['input'][0]['content']
+                image_url = next(p['image_url'] for p in content
+                                 if p['type'] == 'input_image')
+                self.assertTrue(
+                    image_url.startswith(f'data:{content_type};base64,'),
+                    image_url[:40])
+
+    def test_get_on_the_read_url_is_405(self):
+        self.assertEqual(self.client.get(self.read_url).status_code, 405)
+
+    def test_throttle_rate_is_30_per_day(self):
+        # pins the deployed rate: changing it should be a conscious edit.
+        # Known trade: DRF checks throttles before view code runs, so
+        # even 404 answers consume read quota.
+        self.assertEqual(
+            settings.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']['receipt_read'],
+            '30/day')
+
+    def test_read_without_receipt_is_404(self):
+        self.client.delete(self.url)
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 404)
+
+    def test_read_when_the_file_is_missing_on_disk_is_404(self):
+        self.expense.refresh_from_db()
+        os.remove(self.disk_path())
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 404)
+
+    def test_read_on_soft_deleted_expense_is_404(self):
+        self.expense.deleted_at = timezone.now()
+        self.expense.save(update_fields=['deleted_at'])
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 404)
+
+    def test_read_on_nonexistent_group_is_404(self):
+        self.read_url = reverse('split:expense-receipt-read',
+                                kwargs={'group_id': 999999, 'id': self.expense.id})
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 404)
+
+    def test_non_member_is_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 404)
+
+    def test_unauthenticated_is_401(self):
+        self.client.force_authenticate(user=None)
+        response, _ = self.read(self.llm_payload())
+        self.assertEqual(response.status_code, 401)
+
+    def test_unverified_email_is_403(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.friend.is_verified = False
+        self.friend.save()
+        client.force_authenticate(user=self.friend)
+        self.assertEqual(client.post(self.read_url).status_code, 403)
+
+    @patch('rest_framework.throttling.ScopedRateThrottle.get_rate')
+    def test_second_read_throttled(self, mock):
+        cache.clear()
+        mock.return_value = '1/day'
+        self.assertEqual(self.read(self.llm_payload())[0].status_code, 200)
+        self.assertEqual(self.read(self.llm_payload())[0].status_code, 429)
 
 
 class GroupExpenseExactSplitTest(GroupExpenseViewTestBase):
