@@ -4,6 +4,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
+from django.http import FileResponse, Http404
 from django.template.loader import render_to_string
 from django.utils import timezone
 from rest_framework import filters, status
@@ -20,8 +21,9 @@ from .models import (
     ExpenseGroup, GroupExpense, GroupExpenseItem, GroupExpenseShare,
     GroupInvite, GroupMember, Settlement)
 from .serializers import (
-    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, GroupInviteSerializer,
-    SettlementSerializer, TransferSerializer)
+    ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, 
+    GroupInviteSerializer, ReceiptUploadSerializer, SettlementSerializer, 
+    TransferSerializer)
 from .services import group_balances, who_owes_whom
 from .tokens import generate_token, hash_token
 
@@ -202,6 +204,59 @@ class GroupExpenseRetrieveUpdateDeleteView(GroupExpenseView, RetrieveUpdateDestr
         """
         instance.deleted_at = timezone.now()
         instance.save(update_fields=['deleted_at'])
+
+
+class ReceiptView(GroupExpenseView):
+    """
+    upload, download and remove the receipt image of one group expense.
+    Access and 404 semantics are inherited: active real member of the
+    expense's group, and get_queryset excludes soft-deleted expenses,
+    so all three verbs 404 on them. The file is only ever served through
+    this view, never from MEDIA_URL: receipts are private group data.
+    """
+
+    serializer_class = ReceiptUploadSerializer
+
+    def get_queryset(self):
+        # one expense, no receipt lines to read: skip the items prefetch
+        return GroupExpense.objects.filter(
+            group=self.get_group(),
+            deleted_at__isnull=True)
+
+    def post(self, request, *args, **kwargs):
+        """
+        The new file is written and the row updated before the
+        old file is deleted, so a failed save leaves the old receipt
+        untouched.
+        """
+        expense = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        file = serializer.validated_data['file']
+        old = expense.receipt.name if expense.receipt else None
+        expense.receipt.save(file.name, file)
+        if old:
+            expense.receipt.storage.delete(old)
+        return Response(status=status.HTTP_201_CREATED)
+
+    def get(self, request, *args, **kwargs):
+        expense = self.get_object()
+        if not expense.receipt:
+            raise Http404
+        try:
+            return FileResponse(expense.receipt.open('rb'))
+        except FileNotFoundError:
+            # the field is set but the file is gone (removed on disk
+            # behind Django's back): same answer as no receipt, never a 500
+            raise Http404
+
+    def delete(self, request, *args, **kwargs):
+        expense = self.get_object()
+        if not expense.receipt:
+            raise Http404
+        expense.receipt.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class SettlementListCreateView(GroupURLView, ListCreateAPIView):

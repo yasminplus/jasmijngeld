@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+from django.core.validators import FileExtensionValidator
+
 from rest_framework import serializers
 
 from expenses.models import ExpenseCategory
@@ -258,6 +260,21 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
             
 
         return attrs
+
+
+class ReceiptUploadSerializer(serializers.Serializer):
+    # allow_empty_file=False rejects 0-byte uploads: an empty receipt
+    # image is broken data, not a receipt. Stated explicitly although it
+    # is DRF's default, so the contract is in the code, not the library.
+    file = serializers.FileField(allow_empty_file=False, validators=[
+        FileExtensionValidator(allowed_extensions=['jpg', 'jpeg', 'png', 'webp'])])
+
+    def validate_file(self, value):
+        if value.size > 8 * 1024 * 1024:
+            raise serializers.ValidationError(
+                "file is larger than 8MB"
+            )
+        return value
 
 
 class SettlementSerializer(serializers.ModelSerializer):
