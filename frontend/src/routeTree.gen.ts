@@ -20,8 +20,10 @@ import { Route as AuthLayoutLoginRouteImport } from './routes/_authLayout/login'
 import { Route as AuthLayoutForgotPasswordRouteImport } from './routes/_authLayout/forgot-password'
 import { Route as AuthLayoutFinishResetRouteImport } from './routes/_authLayout/finish-reset'
 import { Route as DashboardLayoutProfileIndexRouteImport } from './routes/_dashboardLayout/profile/index'
+import { Route as DashboardLayoutGroupsIndexRouteImport } from './routes/_dashboardLayout/groups/index'
 import { Route as DashboardLayoutExpensesIndexRouteImport } from './routes/_dashboardLayout/expenses/index'
 import { Route as DashboardLayoutAccountscardsIndexRouteImport } from './routes/_dashboardLayout/accountscards/index'
+import { Route as DashboardLayoutGroupsGroupIdRouteImport } from './routes/_dashboardLayout/groups/$groupId'
 import { Route as DashboardLayoutExpensesNewRouteImport } from './routes/_dashboardLayout/expenses/new'
 import { Route as DashboardLayoutAccountscardsNewRouteImport } from './routes/_dashboardLayout/accountscards/new'
 import { Route as AuthLayoutCheckEmailEmailTypeRouteImport } from './routes/_authLayout/check-email.$emailType'
@@ -86,6 +88,12 @@ const DashboardLayoutProfileIndexRoute =
     path: '/profile/',
     getParentRoute: () => DashboardLayoutRouteRoute,
   } as any)
+const DashboardLayoutGroupsIndexRoute =
+  DashboardLayoutGroupsIndexRouteImport.update({
+    id: '/groups/',
+    path: '/groups/',
+    getParentRoute: () => DashboardLayoutRouteRoute,
+  } as any)
 const DashboardLayoutExpensesIndexRoute =
   DashboardLayoutExpensesIndexRouteImport.update({
     id: '/expenses/',
@@ -96,6 +104,12 @@ const DashboardLayoutAccountscardsIndexRoute =
   DashboardLayoutAccountscardsIndexRouteImport.update({
     id: '/accountscards/',
     path: '/accountscards/',
+    getParentRoute: () => DashboardLayoutRouteRoute,
+  } as any)
+const DashboardLayoutGroupsGroupIdRoute =
+  DashboardLayoutGroupsGroupIdRouteImport.update({
+    id: '/groups/$groupId',
+    path: '/groups/$groupId',
     getParentRoute: () => DashboardLayoutRouteRoute,
   } as any)
 const DashboardLayoutExpensesNewRoute =
@@ -153,8 +167,10 @@ export interface FileRoutesByFullPath {
   '/check-email/$emailType': typeof AuthLayoutCheckEmailEmailTypeRoute
   '/accountscards/new': typeof DashboardLayoutAccountscardsNewRoute
   '/expenses/new': typeof DashboardLayoutExpensesNewRoute
+  '/groups/$groupId': typeof DashboardLayoutGroupsGroupIdRoute
   '/accountscards': typeof DashboardLayoutAccountscardsIndexRoute
   '/expenses': typeof DashboardLayoutExpensesIndexRoute
+  '/groups': typeof DashboardLayoutGroupsIndexRoute
   '/profile': typeof DashboardLayoutProfileIndexRoute
   '/reset-password/$uidb64/$token': typeof AuthLayoutResetPasswordUidb64TokenRoute
   '/verify/$uidb64/$token': typeof AuthLayoutVerifyUidb64TokenRoute
@@ -173,8 +189,10 @@ export interface FileRoutesByTo {
   '/check-email/$emailType': typeof AuthLayoutCheckEmailEmailTypeRoute
   '/accountscards/new': typeof DashboardLayoutAccountscardsNewRoute
   '/expenses/new': typeof DashboardLayoutExpensesNewRoute
+  '/groups/$groupId': typeof DashboardLayoutGroupsGroupIdRoute
   '/accountscards': typeof DashboardLayoutAccountscardsIndexRoute
   '/expenses': typeof DashboardLayoutExpensesIndexRoute
+  '/groups': typeof DashboardLayoutGroupsIndexRoute
   '/profile': typeof DashboardLayoutProfileIndexRoute
   '/reset-password/$uidb64/$token': typeof AuthLayoutResetPasswordUidb64TokenRoute
   '/verify/$uidb64/$token': typeof AuthLayoutVerifyUidb64TokenRoute
@@ -196,8 +214,10 @@ export interface FileRoutesById {
   '/_authLayout/check-email/$emailType': typeof AuthLayoutCheckEmailEmailTypeRoute
   '/_dashboardLayout/accountscards/new': typeof DashboardLayoutAccountscardsNewRoute
   '/_dashboardLayout/expenses/new': typeof DashboardLayoutExpensesNewRoute
+  '/_dashboardLayout/groups/$groupId': typeof DashboardLayoutGroupsGroupIdRoute
   '/_dashboardLayout/accountscards/': typeof DashboardLayoutAccountscardsIndexRoute
   '/_dashboardLayout/expenses/': typeof DashboardLayoutExpensesIndexRoute
+  '/_dashboardLayout/groups/': typeof DashboardLayoutGroupsIndexRoute
   '/_dashboardLayout/profile/': typeof DashboardLayoutProfileIndexRoute
   '/_authLayout/reset-password/$uidb64/$token': typeof AuthLayoutResetPasswordUidb64TokenRoute
   '/_authLayout/verify/$uidb64/$token': typeof AuthLayoutVerifyUidb64TokenRoute
@@ -218,8 +238,10 @@ export interface FileRouteTypes {
     | '/check-email/$emailType'
     | '/accountscards/new'
     | '/expenses/new'
+    | '/groups/$groupId'
     | '/accountscards'
     | '/expenses'
+    | '/groups'
     | '/profile'
     | '/reset-password/$uidb64/$token'
     | '/verify/$uidb64/$token'
@@ -238,8 +260,10 @@ export interface FileRouteTypes {
     | '/check-email/$emailType'
     | '/accountscards/new'
     | '/expenses/new'
+    | '/groups/$groupId'
     | '/accountscards'
     | '/expenses'
+    | '/groups'
     | '/profile'
     | '/reset-password/$uidb64/$token'
     | '/verify/$uidb64/$token'
@@ -260,8 +284,10 @@ export interface FileRouteTypes {
     | '/_authLayout/check-email/$emailType'
     | '/_dashboardLayout/accountscards/new'
     | '/_dashboardLayout/expenses/new'
+    | '/_dashboardLayout/groups/$groupId'
     | '/_dashboardLayout/accountscards/'
     | '/_dashboardLayout/expenses/'
+    | '/_dashboardLayout/groups/'
     | '/_dashboardLayout/profile/'
     | '/_authLayout/reset-password/$uidb64/$token'
     | '/_authLayout/verify/$uidb64/$token'
@@ -355,6 +381,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardLayoutProfileIndexRouteImport
       parentRoute: typeof DashboardLayoutRouteRoute
     }
+    '/_dashboardLayout/groups/': {
+      id: '/_dashboardLayout/groups/'
+      path: '/groups'
+      fullPath: '/groups'
+      preLoaderRoute: typeof DashboardLayoutGroupsIndexRouteImport
+      parentRoute: typeof DashboardLayoutRouteRoute
+    }
     '/_dashboardLayout/expenses/': {
       id: '/_dashboardLayout/expenses/'
       path: '/expenses'
@@ -367,6 +400,13 @@ declare module '@tanstack/react-router' {
       path: '/accountscards'
       fullPath: '/accountscards'
       preLoaderRoute: typeof DashboardLayoutAccountscardsIndexRouteImport
+      parentRoute: typeof DashboardLayoutRouteRoute
+    }
+    '/_dashboardLayout/groups/$groupId': {
+      id: '/_dashboardLayout/groups/$groupId'
+      path: '/groups/$groupId'
+      fullPath: '/groups/$groupId'
+      preLoaderRoute: typeof DashboardLayoutGroupsGroupIdRouteImport
       parentRoute: typeof DashboardLayoutRouteRoute
     }
     '/_dashboardLayout/expenses/new': {
@@ -451,8 +491,10 @@ interface DashboardLayoutRouteRouteChildren {
   DashboardLayoutSettingsRoute: typeof DashboardLayoutSettingsRoute
   DashboardLayoutAccountscardsNewRoute: typeof DashboardLayoutAccountscardsNewRoute
   DashboardLayoutExpensesNewRoute: typeof DashboardLayoutExpensesNewRoute
+  DashboardLayoutGroupsGroupIdRoute: typeof DashboardLayoutGroupsGroupIdRoute
   DashboardLayoutAccountscardsIndexRoute: typeof DashboardLayoutAccountscardsIndexRoute
   DashboardLayoutExpensesIndexRoute: typeof DashboardLayoutExpensesIndexRoute
+  DashboardLayoutGroupsIndexRoute: typeof DashboardLayoutGroupsIndexRoute
   DashboardLayoutProfileIndexRoute: typeof DashboardLayoutProfileIndexRoute
   DashboardLayoutAccountscardsSourceIdEditRoute: typeof DashboardLayoutAccountscardsSourceIdEditRoute
   DashboardLayoutExpensesExpIdEditRoute: typeof DashboardLayoutExpensesExpIdEditRoute
@@ -463,9 +505,11 @@ const DashboardLayoutRouteRouteChildren: DashboardLayoutRouteRouteChildren = {
   DashboardLayoutSettingsRoute: DashboardLayoutSettingsRoute,
   DashboardLayoutAccountscardsNewRoute: DashboardLayoutAccountscardsNewRoute,
   DashboardLayoutExpensesNewRoute: DashboardLayoutExpensesNewRoute,
+  DashboardLayoutGroupsGroupIdRoute: DashboardLayoutGroupsGroupIdRoute,
   DashboardLayoutAccountscardsIndexRoute:
     DashboardLayoutAccountscardsIndexRoute,
   DashboardLayoutExpensesIndexRoute: DashboardLayoutExpensesIndexRoute,
+  DashboardLayoutGroupsIndexRoute: DashboardLayoutGroupsIndexRoute,
   DashboardLayoutProfileIndexRoute: DashboardLayoutProfileIndexRoute,
   DashboardLayoutAccountscardsSourceIdEditRoute:
     DashboardLayoutAccountscardsSourceIdEditRoute,

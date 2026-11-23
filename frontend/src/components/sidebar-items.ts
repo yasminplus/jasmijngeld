@@ -1,4 +1,4 @@
-import { CreditCard, Home, HandCoins, Settings } from "lucide-react"
+import { CreditCard, Home, HandCoins, Settings, Users } from "lucide-react"
 
 // Sidebar menu items
 export const sidebarItems = [
@@ -11,6 +11,11 @@ export const sidebarItems = [
     title: "Expenses",
     url: "/expenses",
     icon: HandCoins,
+  },
+  {
+    title: "Shared expenses",
+    url: "/groups",
+    icon: Users,
   },
   {
     title: "Accounts & Cards",
