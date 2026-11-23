@@ -2,9 +2,9 @@ from django.urls import path
 
 from .views import (
     AcceptInvitationView, ExpenseGroupListCreateView, ExpenseGroupRetrieveView, 
-    GhostGroupView, GhostMemberCreateView, GroupExpenseListCreateView,
+    GhostGroupView, GhostMemberCreateView, GroupBalancesView, GroupExpenseListCreateView,
     GroupExpenseRetrieveUpdateDeleteView, GroupInviteView, GroupLeaveView,
-    ReceiptReadView, ReceiptView, SettlementListCreateView, ViewTokenGenerateView
+    ReceiptReadView, ReceiptView, SettlementListCreateView, SettleUpView, ViewTokenGenerateView
 )
 
 app_name = 'split'
@@ -20,6 +20,8 @@ urlpatterns = [
     path("groups/<int:group_id>/expenses/<int:id>/receipt/read",
          ReceiptReadView.as_view(), name="expense-receipt-read"),
     path("groups/<int:group_id>/settlements/", SettlementListCreateView.as_view(), name="settlement-listcreate"),
+    path("groups/<int:group_id>/balances/", GroupBalancesView.as_view(), name="group-balances"),
+    path("groups/<int:group_id>/settle-up/", SettleUpView.as_view(), name="group-settle-up"),
     path("groups/<int:group_id>/invites/", GroupInviteView.as_view(), name="group-invite"),
     path("groups/<int:group_id>/leave/", GroupLeaveView.as_view(), name="group-leave"),
     path("groups/<int:group_id>/members/", GhostMemberCreateView.as_view(), name="ghost-member-create"),

@@ -563,6 +563,19 @@ class GroupExpenseViewTestBase(APITestCase):
         self.assertEqual(GroupExpense.objects.count(), 0)
         self.assertEqual(GroupExpenseShare.objects.count(), 0)
 
+    def add_expense(self, payer, participants, amount, currency=None):
+        """expense with equal shares, the same way the create view does"""
+        expense = GroupExpense.objects.create(
+            group=self.group, payer=payer, logged_by=self.user,
+            amount=Decimal(amount), currency=currency or self.group.currency,
+            date=date(2026, 10, 20), description="Test expense")
+        members = sorted(participants, key=lambda m: m.id)
+        shares = split_equal(expense.amount, len(members))
+        GroupExpenseShare.objects.bulk_create(
+            GroupExpenseShare(expense=expense, member=member, share=share)
+            for member, share in zip(members, shares))
+        return expense
+
 
 class GroupExpenseCreateTest(GroupExpenseViewTestBase):
     def test_create_expense_with_equal_shares(self):
@@ -2703,19 +2716,6 @@ class SettlementTest(GroupExpenseViewTestBase):
             amount=Decimal(amount), currency=currency or self.group.currency,
             date=when or date(2026, 11, 4), logged_by=self.user)
 
-    def add_expense(self, payer, participants, amount, currency=None):
-        """expense with equal shares, the same way the create view does"""
-        expense = GroupExpense.objects.create(
-            group=self.group, payer=payer, logged_by=self.user,
-            amount=Decimal(amount), currency=currency or self.group.currency,
-            date=date(2026, 10, 20), description="Test expense")
-        members = sorted(participants, key=lambda m: m.id)
-        shares = split_equal(expense.amount, len(members))
-        GroupExpenseShare.objects.bulk_create(
-            GroupExpenseShare(expense=expense, member=member, share=share)
-            for member, share in zip(members, shares))
-        return expense
-
     # create
 
     def test_create_settlement(self):
@@ -2966,6 +2966,243 @@ class SettlementTest(GroupExpenseViewTestBase):
             self.m_user.id: {'EUR': Decimal('-2.00')},
             self.m_friend.id: {},
             self.m_ghost.id: {'EUR': Decimal('2.00')}})
+
+
+class BalancesEndpointTest(GroupExpenseViewTestBase):
+    """GET groups/<gid>/balances/: group_balances() through the API"""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse('split:group-balances', kwargs={'group_id': self.group.id})
+
+    def row(self, response, member):
+        return next(r for r in response.data if r['member'] == member.id)
+
+    def test_no_expenses_lists_every_member_with_empty_balances(self):
+        """all members appear, sorted by id; LEFT and ghost members included"""
+        m_left = GroupMember.objects.create(group=self.group, display_name="Gone")
+        m_left.status = GroupMember.Status.LEFT
+        m_left.left_at = timezone.now()
+        m_left.save(update_fields=['status', 'left_at'])
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r['member'] for r in response.data],
+                         sorted([self.m_user.id, self.m_friend.id, self.m_ghost.id, m_left.id]))
+        for row in response.data:
+            self.assertEqual(row['balances'], [])
+
+    def test_left_member_with_history_keeps_their_row(self):
+        """any status means LEFT too: a member who settles out and then
+        leaves keeps their row, with the kept 0.00 key. Reached through
+        the real leave endpoint, so the guard only passes on a zero balance."""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '100.00')
+        Settlement.objects.create(
+            group=self.group, from_member=self.m_friend, to_member=self.m_user,
+            amount=Decimal('50.00'), currency="EUR",
+            date=date(2026, 11, 4), logged_by=self.user)
+        self.client.force_authenticate(user=self.friend)
+        self.assertEqual(self.client.post(
+            reverse('split:group-leave', kwargs={'group_id': self.group.id})).status_code, 204)
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(self.url)
+        self.assertEqual(self.row(response, self.m_friend)['balances'],
+                         [{'currency': 'EUR', 'amount': '0.00'}])
+
+    def test_shape_and_values(self):
+        """payer +amount, participants -share each; names follow the one name rule"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        # payer participates too: +90 paid - 30 own share = +60
+        self.assertEqual(self.row(response, self.m_user), {
+            'member': self.m_user.id, 'name': 'Dewi User',
+            'balances': [{'currency': 'EUR', 'amount': '60.00'}]})
+        self.assertEqual(self.row(response, self.m_friend)['balances'],
+                         [{'currency': 'EUR', 'amount': '-30.00'}])
+        # ghost: display_name wins
+        self.assertEqual(self.row(response, self.m_ghost)['name'], 'Mom')
+        self.assertEqual(self.row(response, self.m_ghost)['balances'],
+                         [{'currency': 'EUR', 'amount': '-30.00'}])
+
+    def test_currencies_sorted_and_never_combined(self):
+        """several currencies on one member: entries sorted by code, separate amounts"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        self.add_expense(self.m_friend, [self.m_user, self.m_friend], '50.00', currency='USD')
+        response = self.client.get(self.url)
+        self.assertEqual(self.row(response, self.m_user)['balances'], [
+            {'currency': 'EUR', 'amount': '45.00'},
+            {'currency': 'USD', 'amount': '-25.00'}])
+        self.assertEqual(self.row(response, self.m_friend)['balances'], [
+            {'currency': 'EUR', 'amount': '-45.00'},
+            {'currency': 'USD', 'amount': '25.00'}])
+
+    def test_soft_deleted_expense_excluded(self):
+        """a soft-deleted expense counts as if it never existed"""
+        expense = self.add_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        expense.deleted_at = timezone.now()
+        expense.save(update_fields=['deleted_at'])
+        response = self.client.get(self.url)
+        for row in response.data:
+            self.assertEqual(row['balances'], [])
+
+    def test_settlements_included(self):
+        """a recorded payment shifts the nets exactly like group_balances does"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        Settlement.objects.create(
+            group=self.group, from_member=self.m_friend, to_member=self.m_user,
+            amount=Decimal('30.00'), currency="EUR",
+            date=date(2026, 11, 4), logged_by=self.user)
+        response = self.client.get(self.url)
+        # +60 net, minus the 30 just received = +30; the friend is settled out
+        self.assertEqual(self.row(response, self.m_user)['balances'],
+                         [{'currency': 'EUR', 'amount': '30.00'}])
+        self.assertEqual(self.row(response, self.m_friend)['balances'],
+                         [{'currency': 'EUR', 'amount': '0.00'}])
+        self.assertEqual(self.row(response, self.m_ghost)['balances'],
+                         [{'currency': 'EUR', 'amount': '-30.00'}])
+
+    def test_settlement_only_currency_in_json(self):
+        """a currency that exists only through a settlement still appears,
+        as its own sorted entry; mirrors the service-level USD test"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        Settlement.objects.create(
+            group=self.group, from_member=self.m_friend, to_member=self.m_user,
+            amount=Decimal('25.00'), currency="USD",
+            date=date(2026, 11, 4), logged_by=self.user)
+        response = self.client.get(self.url)
+        self.assertEqual(self.row(response, self.m_user)['balances'], [
+            {'currency': 'EUR', 'amount': '60.00'},
+            {'currency': 'USD', 'amount': '-25.00'}])
+        self.assertEqual(self.row(response, self.m_friend)['balances'], [
+            {'currency': 'EUR', 'amount': '-30.00'},
+            {'currency': 'USD', 'amount': '25.00'}])
+        self.assertEqual(self.row(response, self.m_ghost)['balances'],
+                         [{'currency': 'EUR', 'amount': '-30.00'}])
+
+    # access: same shared rule as every GroupURLView endpoint
+
+    def test_post_rejected(self):
+        """read-only endpoint: POST is a 405"""
+        response = self.client.post(self.url, {}, format='json')
+        self.assertEqual(response.status_code, 405)
+
+    def test_non_member_gets_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_nonexistent_group_gets_404(self):
+        url = reverse('split:group-balances', kwargs={'group_id': 999999})
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_unauthenticated_rejected(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+
+    def test_unverified_email_rejected(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.user.is_verified = False
+        self.user.save()
+        client.force_authenticate(user=self.user)
+        self.assertEqual(client.get(self.url).status_code, 403)
+
+
+class SettleUpEndpointTest(GroupExpenseViewTestBase):
+    """GET groups/<gid>/settle-up/: who_owes_whom() through the API"""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse('split:group-settle-up', kwargs={'group_id': self.group.id})
+
+    def test_settled_group_returns_empty_list(self):
+        """no expenses, no settlements: nothing to settle"""
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+    def test_suggestions_after_one_expense(self):
+        """90 split three ways: both non-payers owe the payer 30; exact shape"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        # debtors tie at 30.00 each, so member id order decides
+        self.assertEqual(response.data, [
+            {'from_member': self.m_friend.id, 'to_member': self.m_user.id,
+             'currency': 'EUR', 'amount': '30.00'},
+            {'from_member': self.m_ghost.id, 'to_member': self.m_user.id,
+             'currency': 'EUR', 'amount': '30.00'}])
+
+    def test_settlement_removes_its_suggestion(self):
+        """recording the suggested payment removes exactly that transfer"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        Settlement.objects.create(
+            group=self.group, from_member=self.m_friend, to_member=self.m_user,
+            amount=Decimal('30.00'), currency="EUR",
+            date=date(2026, 11, 4), logged_by=self.user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.data, [
+            {'from_member': self.m_ghost.id, 'to_member': self.m_user.id,
+             'currency': 'EUR', 'amount': '30.00'}])
+
+    def test_overpaid_settlement_flips_direction(self):
+        """paying back more than owed reverses the roles: yesterday's debtor
+        is owed, and the suggestion points the other way"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '100.00')
+        Settlement.objects.create(
+            group=self.group, from_member=self.m_friend, to_member=self.m_user,
+            amount=Decimal('60.00'), currency="EUR",
+            date=date(2026, 11, 4), logged_by=self.user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.data, [
+            {'from_member': self.m_user.id, 'to_member': self.m_friend.id,
+             'currency': 'EUR', 'amount': '10.00'}])
+
+    def test_multi_currency_transfers_sorted(self):
+        """transfers of several currencies: currency blocks ordered, 
+        amounts never combined, directions independent per currency"""
+        self.add_expense(self.m_user, [self.m_user, self.m_friend], '90.00')
+        self.add_expense(self.m_friend, [self.m_user, self.m_friend], '20.00', currency='IDR')
+        response = self.client.get(self.url)
+        self.assertEqual(response.data, [
+            {'from_member': self.m_friend.id, 'to_member': self.m_user.id,
+             'currency': 'EUR', 'amount': '45.00'},
+            {'from_member': self.m_user.id, 'to_member': self.m_friend.id,
+             'currency': 'IDR', 'amount': '10.00'}])
+
+    def test_deleted_expense_excluded(self):
+        """a deleted expense's debts vanish from the suggestions; deleted
+        through the real DELETE endpoint. Settlements have no delete path,
+        so their deleted_at half lives in the service-level tests only."""
+        expense = self.add_expense(self.m_user, [self.m_user, self.m_friend, self.m_ghost], '90.00')
+        self.client.delete(reverse('split:expense-retrieveupdatedelete',
+                                   kwargs={'group_id': self.group.id, 'id': expense.id}))
+        response = self.client.get(self.url)
+        self.assertEqual(response.data, [])
+
+    # access: same shared rule as every GroupURLView endpoint
+
+    def test_post_rejected(self):
+        """read-only endpoint: POST is a 405"""
+        response = self.client.post(self.url, {}, format='json')
+        self.assertEqual(response.status_code, 405)
+
+    def test_non_member_gets_404(self):
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_nonexistent_group_gets_404(self):
+        url = reverse('split:group-settle-up', kwargs={'group_id': 999999})
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_unauthenticated_rejected(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+
+    def test_unverified_email_rejected(self):
+        client = APIClient()  # plain client: ForceVerifyEmailAPIClient would verify the user
+        self.user.is_verified = False
+        self.user.save()
+        client.force_authenticate(user=self.user)
+        self.assertEqual(client.get(self.url).status_code, 403)
 
 
 class GhostMemberCreateTest(GroupExpenseViewTestBase):

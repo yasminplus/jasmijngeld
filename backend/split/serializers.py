@@ -9,14 +9,21 @@ from .models import ExpenseGroup, GroupExpense, GroupInvite, GroupMember, Settle
 from .services import itemized_shares, split_equal
 
 
+def member_display_name(member) -> str:
+    """a GroupMember's display name: ghost display_name, else the user's
+    full name, else their email -- the one name rule, shared by
+    GroupMemberSerializer and the balances endpoint"""
+    if member.display_name:
+        return member.display_name
+    return member.user.full_name.strip() or member.user.email
+
+
 class GroupMemberSerializer(serializers.ModelSerializer):
     name = serializers.SerializerMethodField()
     is_ghost = serializers.BooleanField(read_only=True)
 
     def get_name(self, obj):
-        if obj.display_name:
-            return obj.display_name
-        return obj.user.full_name.strip() or obj.user.email
+        return member_display_name(obj)
 
     class Meta:
         model = GroupMember
@@ -341,6 +348,21 @@ class TransferSerializer(serializers.Serializer):
     to_member = serializers.IntegerField()
     currency = serializers.CharField()
     amount = serializers.DecimalField(max_digits=14, decimal_places=2)
+
+
+class CurrencyBalanceSerializer(serializers.Serializer):
+    """one member's net in one currency: {"currency": "EUR", "amount":
+    "-30.00"}; positive is owed to the member, negative is owed by them"""
+    currency = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=14, decimal_places=2)
+
+
+class MemberBalanceSerializer(serializers.Serializer):
+    """one balances-endpoint row: member id, display name, and that
+    member's per-currency nets from group_balances(), sorted by currency"""
+    member = serializers.IntegerField()
+    name = serializers.CharField()
+    balances = CurrencyBalanceSerializer(many=True)
 
 
 class GroupInviteSerializer(serializers.ModelSerializer):

@@ -24,8 +24,8 @@ from .models import (
     GroupInvite, GroupMember, Settlement)
 from .serializers import (
     ExpenseGroupSerializer, GhostMemberCreateSerializer, GroupExpenseSerializer, 
-    GroupInviteSerializer, ReceiptUploadSerializer, SettlementSerializer, 
-    TransferSerializer)
+    GroupInviteSerializer, MemberBalanceSerializer, ReceiptUploadSerializer, 
+    SettlementSerializer, TransferSerializer, member_display_name)
 from .services import group_balances, read_receipt_with_llm, who_owes_whom
 from .tokens import generate_token, hash_token
 
@@ -333,6 +333,41 @@ class SettlementListCreateView(GroupURLView, ListCreateAPIView):
         serializer.save(
             group=group, logged_by=self.request.user,
             currency=serializer.validated_data.get('currency') or group.currency)
+
+
+class GroupBalancesView(GroupURLView):
+    """
+    GET groups/<gid>/balances/: 
+    every member's net balance, per currency, computed by group_balances(). 
+    One row per member of the group (any status, ghosts included), 
+    sorted by member id; a member with no activity gets an empty balances list.
+    Currencies within a row are sorted by code and never combined. 
+    Positive amount: the member is owed; negative: owes. Read-only, no body.
+    """
+
+    def get(self, request, *args, **kwargs):
+        group = self.get_group()
+        balances = group_balances(group)
+        rows = [{
+            'member': member.id,
+            'name': member_display_name(member),
+            'balances': [{'currency': currency, 'amount': amount}
+                         for currency, amount in sorted(balances[member.id].items())],
+        } for member in sorted(group.members.all(), key=lambda m: m.id)]
+        return Response(MemberBalanceSerializer(rows, many=True).data)
+
+
+class SettleUpView(GroupURLView):
+    """
+    GET groups/<gid>/settle-up/: the suggested payments that zero the
+    group, who_owes_whom() over group_balances(). Greedy largest-first,
+    currencies settled independently; [] when already settled. Amounts
+    are what to pay, never balance deltas. Read-only, no body.
+    """
+
+    def get(self, request, *args, **kwargs):
+        transfers = who_owes_whom(group_balances(self.get_group()))
+        return Response(TransferSerializer(transfers, many=True).data)
 
 
 class GroupLeaveView(GroupURLView):
