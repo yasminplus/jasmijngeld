@@ -108,6 +108,7 @@ class GroupExpenseShare(models.Model):
     share = models.DecimalField(max_digits=14, decimal_places=2)
 
     class Meta:
+        ordering = ['member_id']
         constraints = [
             models.UniqueConstraint(fields=['expense', 'member'], name='unique_expense_member_share'),
         ]

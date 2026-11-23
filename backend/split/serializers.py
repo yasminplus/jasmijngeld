@@ -147,6 +147,15 @@ class ItemReadSerializer(serializers.Serializer):
     amount = serializers.DecimalField(read_only=True, max_digits=14, decimal_places=2)
     participants = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
 
+
+class ShareReadSerializer(serializers.Serializer):
+    """one stored share row as it is on read: 
+    member id and that member's amount; Σ share == the expense's amount, 
+    rows in member-id order"""
+    member = serializers.PrimaryKeyRelatedField(read_only=True)
+    share = serializers.DecimalField(read_only=True, max_digits=14, decimal_places=2)
+
+
 class GroupExpenseSerializer(serializers.ModelSerializer):
     payer = GroupMemberField()
     split = SplitSerializer(write_only=True, required=False)
@@ -155,12 +164,13 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
         queryset=ExpenseCategory.objects.all(), slug_field='name',
         required=False, allow_null=True)
     items = ItemReadSerializer(many=True, read_only=True)
+    shares = ShareReadSerializer(many=True, read_only=True)
 
     class Meta:
         model = GroupExpense
         fields = ['id', 'group', 'amount', 'currency', 'date', 'description',
-                  'category', 'payer', 'split_mode', 'split', 'items', 'logged_by',
-                  'created_at', 'updated_at']
+                  'category', 'payer', 'split_mode', 'split', 'items', 'shares',
+                  'logged_by', 'created_at', 'updated_at']
         # split_mode is read-only: the view writes it from split's mode,
         # it's never accepted as a bare field
         read_only_fields = ['group', 'split_mode', 'logged_by', 'created_at', 'updated_at']

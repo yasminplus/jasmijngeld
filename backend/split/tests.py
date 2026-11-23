@@ -673,7 +673,8 @@ class GroupExpenseCreateTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'shares',
+            'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['group'], self.group.id)
         self.assertEqual(response.data['split_mode'], "EQUAL")
         self.assertEqual(response.data['amount'], '90.00')
@@ -872,7 +873,8 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
         item = response.data['results'][0]
         self.assertEqual(set(item.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'shares',
+            'logged_by', 'created_at', 'updated_at'})
 
     def test_pagination_second_page(self):
         for i in range(51):
@@ -885,6 +887,68 @@ class GroupExpenseListTest(GroupExpenseViewTestBase):
         page2 = self.client.get(response.data['next'])
         self.assertEqual(page2.status_code, 200)
         self.assertEqual(len(page2.data['results']), 1)
+
+
+class GroupExpenseSharesReadTest(GroupExpenseViewTestBase):
+    """the read response carries the share rows (member + share), so the
+    frontend can show each member's part for every split mode"""
+
+    def detail_url(self, expense):
+        return reverse('split:expense-retrieveupdatedelete',
+                       kwargs={'group_id': self.group.id, 'id': expense.id})
+
+    def test_equal_shares_on_read(self):
+        self.post()  # 90.00 split among the three base members
+        response = self.client.get(self.url)
+        shares = response.data['results'][0]['shares']
+        self.assertEqual(shares, [
+            {'member': self.m_user.id, 'share': '30.00'},
+            {'member': self.m_friend.id, 'share': '30.00'},
+            {'member': self.m_ghost.id, 'share': '30.00'}])
+
+    def test_uneven_equal_shares_on_read(self):
+        """100.00 over three people: the leftover cent goes to the
+        lowest member id and every value is read back as stored"""
+        self.post(amount="100.00")
+        response = self.client.get(self.url)
+        self.assertEqual(response.data['results'][0]['shares'], [
+            {'member': self.m_user.id, 'share': '33.34'},
+            {'member': self.m_friend.id, 'share': '33.33'},
+            {'member': self.m_ghost.id, 'share': '33.33'}])
+
+    def test_exact_shares_read_in_member_id_order(self):
+        self.post(amount="50.00", split={"mode": "EXACT", "shares": [
+            {"member": self.m_ghost.id, "amount": "10.00"},
+            {"member": self.m_user.id, "amount": "25.00"},
+            {"member": self.m_friend.id, "amount": "15.00"}]})
+        response = self.client.get(self.url)
+        # ghost listed first in the request; rows come back by member id
+        self.assertEqual(response.data['results'][0]['shares'], [
+            {'member': self.m_user.id, 'share': '25.00'},
+            {'member': self.m_friend.id, 'share': '15.00'},
+            {'member': self.m_ghost.id, 'share': '10.00'}])
+
+    def test_itemized_shares_sum_to_amount(self):
+        self.post(amount="12.00", split={"mode": "ITEMIZED", "items": [
+            {"name": "Main", "amount": "9.00",
+             "participants": [{"member": self.m_user.id}, {"member": self.m_friend.id}]},
+            {"name": "Drinks", "amount": "3.00",
+             "participants": [{"member": self.m_user.id}]}]})
+        response = self.client.get(self.url)
+        # ghost is in no item, so ghost gets no share row
+        self.assertEqual(response.data['results'][0]['shares'], [
+            {'member': self.m_user.id, 'share': '7.50'},
+            {'member': self.m_friend.id, 'share': '4.50'}])
+
+    def test_detail_carries_shares(self):
+        self.post()
+        expense = GroupExpense.objects.get()
+        response = self.client.get(self.detail_url(expense))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['shares'], [
+            {'member': self.m_user.id, 'share': '30.00'},
+            {'member': self.m_friend.id, 'share': '30.00'},
+            {'member': self.m_ghost.id, 'share': '30.00'}])
 
 
 class GroupBalancesTest(TestCase):
@@ -1219,7 +1283,8 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'shares',
+            'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['amount'], '90.00')
         self.assertEqual(response.data['description'], "Dinner")
         self.assertEqual(response.data['payer'], self.m_user.id)
@@ -1267,7 +1332,8 @@ class GroupExpenseEditDeleteTest(GroupExpenseViewTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data.keys()), {
             'id', 'group', 'amount', 'currency', 'date', 'description',
-            'category', 'payer', 'split_mode', 'items', 'logged_by', 'created_at', 'updated_at'})
+            'category', 'payer', 'split_mode', 'items', 'shares',
+            'logged_by', 'created_at', 'updated_at'})
         self.assertEqual(response.data['amount'], '60.00')
         self.assertEqual(response.data['description'], "Lunch")
 
