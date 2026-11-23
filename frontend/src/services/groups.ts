@@ -35,6 +35,13 @@ export interface GroupExpenseItem {
   participants: number[];
 }
 
+// one stored share row of an expense: the member's id and their
+// amount; sorted by member id, Σ share == the expense's amount
+export interface GroupExpenseShare {
+  member: number;
+  share: string;
+}
+
 export interface GroupExpense {
   id: number;
   group: number;
@@ -46,6 +53,7 @@ export interface GroupExpense {
   payer: number; // GroupMember id
   split_mode: SplitMode;
   items: GroupExpenseItem[];
+  shares: GroupExpenseShare[];
   logged_by: number;
   created_at: string;
   updated_at: string;
@@ -118,6 +126,35 @@ export const createGroupSchema = z.object({
 });
 
 export type CreateGroupForm = z.infer<typeof createGroupSchema>;
+
+export const inviteMemberSchema = z.object({
+  email: z.string().email('Please enter a valid email address'),
+});
+
+export type InviteMemberForm = z.infer<typeof inviteMemberSchema>;
+
+export const addGhostMemberSchema = z.object({
+  display_name: z.string().min(1, 'Please enter a display name').max(100),
+});
+
+export type AddGhostMemberForm = z.infer<typeof addGhostMemberSchema>;
+
+// the amount may use a comma decimal ("18,50"): normalized to a dot
+// string on submit, which is what the backend's Decimal expects
+export const settleUpSchema = z.object({
+  amount: z.string().min(1, 'Please enter an amount').refine(
+    value => Number(value.replace(',', '.')) > 0,
+    'Please enter an amount greater than 0',
+  ),
+  currency: z.string().min(1, 'Please pick a currency'),
+});
+
+export type SettleUpForm = z.infer<typeof settleUpSchema>;
+
+// "18,50" -> "18.50"; leaves dot strings untouched
+export function normalizeDecimal(value: string): string {
+  return value.replace(',', '.');
+}
 
 // ---------------------------------------------------------------------------
 // API functions
