@@ -12,16 +12,71 @@ interface SuggestedCardProps {
   transfers: Transfer[];
   /** GroupMember id of the viewing user, undefined when not a member */
   viewerMemberId?: number;
-  /** a suggestion row was clicked; the caller opens the settle-up dialog */
-  onPick: (transfer: Transfer) => void;
+  /** a suggestion row was clicked; omit for a read-only view */
+  onPick?: (transfer: Transfer) => void;
 }
 
 // "Suggested" card: the minimal set of payments that clears the group.
 // one row per transfer, viewer rows colored by direction:
-// green when money comes to you, red when it leaves you
+// green when money comes to you, red when it leaves you.
+// without onPick (ghost view) rows render read-only, without chevrons
 export function SuggestedCard({ group, transfers, viewerMemberId, onPick }: SuggestedCardProps) {
   const memberName = (memberId: number): string =>
     group.members.find(member => member.id === memberId)?.name ?? `#${memberId}`;
+
+  const row = (transfer: Transfer, key: string) => {
+    const involvesViewer = transfer.from_member === viewerMemberId
+      || transfer.to_member === viewerMemberId;
+    const toViewer = transfer.to_member === viewerMemberId;
+    const content = (
+      <>
+        <MemberAvatar
+          name={memberName(transfer.from_member)}
+          ghost={group.members.find(member => member.id === transfer.from_member)?.is_ghost}
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[12.5px] font-medium">
+            {transfer.from_member === viewerMemberId
+              ? 'you'
+              : memberName(transfer.from_member)}
+            {' → '}
+            {toViewer ? 'you' : memberName(transfer.to_member)}
+          </span>
+        </span>
+        <span
+          className={`font-mono text-[12px] whitespace-nowrap ${
+            !involvesViewer
+              ? 'text-dim'
+              : toViewer
+                ? 'text-data'
+                : 'text-destructive'
+          }`}
+        >
+          {formatMoney(transfer.amount, transfer.currency)}
+        </span>
+        {onPick && <ChevronRight className="size-[13px] shrink-0 text-faint" aria-hidden />}
+      </>
+    );
+    const rowClass =
+      'flex w-full items-center gap-2.5 border-b border-border px-4 py-[11px] text-left last:border-b-0';
+    if (!onPick) {
+      return (
+        <div key={key} className={rowClass}>
+          {content}
+        </div>
+      );
+    }
+    return (
+      <button
+        key={key}
+        type="button"
+        onClick={() => onPick(transfer)}
+        className={`${rowClass} cursor-pointer transition-colors hover:bg-card-2`}
+      >
+        {content}
+      </button>
+    );
+  };
 
   return (
     <section className="overflow-hidden rounded-lg border border-border bg-card">
@@ -41,45 +96,12 @@ export function SuggestedCard({ group, transfers, viewerMemberId, onPick }: Sugg
           <span className="font-mono text-[12px] text-faint">all settled</span>
         </div>
       ) : (
-        transfers.map((transfer, index) => {
-          const involvesViewer = transfer.from_member === viewerMemberId
-            || transfer.to_member === viewerMemberId;
-          const toViewer = transfer.to_member === viewerMemberId;
-          return (
-            <button
-              key={`${transfer.from_member}-${transfer.to_member}-${transfer.currency}-${index}`}
-              type="button"
-              onClick={() => onPick(transfer)}
-              className="flex w-full items-center gap-2.5 border-b border-border px-4 py-[11px] text-left transition-colors last:border-b-0 hover:bg-card-2"
-            >
-              <MemberAvatar
-                name={memberName(transfer.from_member)}
-                ghost={group.members.find(member => member.id === transfer.from_member)?.is_ghost}
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12.5px] font-medium">
-                  {transfer.from_member === viewerMemberId
-                    ? 'you'
-                    : memberName(transfer.from_member)}
-                  {' → '}
-                  {toViewer ? 'you' : memberName(transfer.to_member)}
-                </span>
-              </span>
-              <span
-                className={`font-mono text-[12px] whitespace-nowrap ${
-                  !involvesViewer
-                    ? 'text-dim'
-                    : toViewer
-                      ? 'text-data'
-                      : 'text-destructive'
-                }`}
-              >
-                {formatMoney(transfer.amount, transfer.currency)}
-              </span>
-              <ChevronRight className="size-[13px] shrink-0 text-faint" aria-hidden />
-            </button>
-          );
-        })
+        transfers.map(transfer =>
+          row(
+            transfer,
+            `${transfer.from_member}-${transfer.to_member}-${transfer.currency}-${transfers.indexOf(transfer)}`,
+          ),
+        )
       )}
     </section>
   );

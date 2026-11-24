@@ -386,3 +386,45 @@ export function acceptInvite(token: string): Promise<{ group: number }> {
       throw error;
     });
 }
+
+// ---------------------------------------------------------------------------
+// Ghost view snapshot (public, token is the credential)
+// ---------------------------------------------------------------------------
+
+// GET /split/view/<token>/: the whole group, read-only. 
+// viewer is the ghost's GroupMember id, so the UI can mark "you" 
+// without a session.
+// balances here is group_balances() raw, i.e. a dict with the shape:
+// {member_id: {currency: amount}}, different from the named rows 
+// for the logged-in members.
+// a member with no activity still has a key, with an empty dict
+export interface GhostSnapshot {
+  viewer: number;
+  group: ExpenseGroup;
+  expenses: GroupExpense[];
+  settlements: Settlement[];
+  balances: Record<string, Record<string, string>>;
+  transfers: Transfer[];
+}
+
+export function getGhostView(token: string): Promise<GhostSnapshot> {
+  return axiosInstance.get(`/api/split/view/${token}/`)
+    .then(response => response['data'])
+    .catch(error => {
+      console.error(error);
+      throw error;
+    });
+}
+
+// snapshot balances dict -> the balancesByMember shape the group
+// detail components take (CurrencyBalance[] keyed by member id)
+export function snapshotBalances(
+  balances: GhostSnapshot['balances'],
+): Record<number, CurrencyBalance[]> {
+  return Object.fromEntries(
+    Object.entries(balances).map(([memberId, byCurrency]) => [
+      Number(memberId),
+      Object.entries(byCurrency).map(([currency, amount]) => ({ currency, amount })),
+    ]),
+  );
+}

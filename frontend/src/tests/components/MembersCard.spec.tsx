@@ -65,7 +65,7 @@ describe('MembersCard', () => {
     expect(screen.getByText('settled')).toBeInTheDocument()
   })
 
-  it('shows a member who owes you as "owes" in green, and one you owe in red with a minus', () => {
+  it('shows an owed member in sage with a plus and an owing member in plum with a minus', () => {
     render(
       <MembersCard
         group={group}
@@ -74,13 +74,14 @@ describe('MembersCard', () => {
         onLeave={() => {}}
       />,
     )
-    // Mila's balance is negative: she owes the viewer → "owes €18,50", green
-    const owesLine = screen.getByText(/owes/).closest('span')!
-    expect(owesLine.className).toContain('text-data')
-    expect(owesLine.textContent).toMatch(/owes.*18[.,]50/)
-    // Fem's balance is positive: the viewer owes her → "−", red
-    const owedLine = screen.getByText(/−.*90/).closest('span')!
-    expect(owedLine.className).toContain('text-destructive')
+    // Fem's balance is +90.000: she is owed → sage, with a plus
+    const owedLine = screen.getByText(/90[.,]?000/).closest('span')!
+    expect(owedLine.className).toContain('text-data')
+    expect(owedLine.textContent).toMatch(/^\+/)
+    // Mila's balance is −18.50: she owes → plum, with a minus
+    const owesLine = screen.getByText(/18[.,]50/).closest('span')!
+    expect(owesLine.className).toContain('text-destructive')
+    expect(owesLine.textContent).toMatch(/^−/)
   })
 
   it('calls onLeave when the leave button is clicked', async () => {

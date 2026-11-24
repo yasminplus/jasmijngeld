@@ -1,5 +1,5 @@
 import { MemberAvatar } from '@/components/groups/avatar';
-import { formatMoney, formatSignedMoney } from '@/lib/money';
+import { formatSignedMoney } from '@/lib/money';
 import {
   type CurrencyBalance, type ExpenseGroup, type GroupMember,
 } from '@/services/groups';
@@ -10,12 +10,14 @@ interface MembersCardProps {
   balancesByMember: Record<number, CurrencyBalance[]>;
   /** GroupMember id of the viewing user, undefined when not a member */
   viewerMemberId?: number;
-  onLeave: () => void;
+  /** opens the leave dialog; omit on read-only views (ghost page) */
+  onLeave?: () => void;
 }
 
-// per-member balance lines, from the viewer's point of view like the
-// mockup: a member who owes shows "owes €X" in green (money coming to
-// you), a member you owe shows "−X" in red; "settled" when none
+// per-member balance lines, from each member's own position — the
+// same sign convention as the balance card: a member who is owed
+// shows "+X" in sage (green), a member who owes shows "−X" in
+// destructive (plum); "settled" when they have no open balance
 function MemberAmounts({ balances }: { balances: CurrencyBalance[] }) {
   const nonZero = balances.filter(balance => Number(balance.amount) !== 0);
   if (nonZero.length === 0) {
@@ -23,21 +25,16 @@ function MemberAmounts({ balances }: { balances: CurrencyBalance[] }) {
   }
   return (
     <span className="flex flex-col items-end">
-      {nonZero.map(balance => {
-        const owesViewer = Number(balance.amount) < 0;
-        return (
-          <span
-            key={balance.currency}
-            className={`font-mono text-[11px] whitespace-nowrap ${
-              owesViewer ? 'text-data' : 'text-destructive'
-            }`}
-          >
-            {owesViewer
-              ? `owes ${formatMoney(-Number(balance.amount), balance.currency)}`
-              : formatSignedMoney(-Number(balance.amount), balance.currency)}
-          </span>
-        );
-      })}
+      {nonZero.map(balance => (
+        <span
+          key={balance.currency}
+          className={`font-mono text-[11px] whitespace-nowrap ${
+            Number(balance.amount) > 0 ? 'text-data' : 'text-destructive'
+          }`}
+        >
+          {formatSignedMoney(balance.amount, balance.currency)}
+        </span>
+      ))}
     </span>
   );
 }
@@ -86,13 +83,15 @@ export function MembersCard({ group, balancesByMember, viewerMemberId, onLeave }
         />
       ))}
 
-      <button
-        type="button"
-        onClick={onLeave}
-        className="block w-full border-t border-border py-[11px] text-center text-[12.5px] font-medium text-destructive transition-colors hover:bg-card-2"
-      >
-        Leave group
-      </button>
+      {onLeave && (
+        <button
+          type="button"
+          onClick={onLeave}
+          className="block w-full border-t border-border py-[11px] text-center text-[12.5px] font-medium text-destructive transition-colors hover:bg-card-2"
+        >
+          Leave group
+        </button>
+      )}
     </section>
   );
 }

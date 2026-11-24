@@ -13,6 +13,7 @@ import { Route as UnverifRouteImport } from './routes/unverif'
 import { Route as DashboardLayoutRouteRouteImport } from './routes/_dashboardLayout/route'
 import { Route as AuthLayoutRouteRouteImport } from './routes/_authLayout/route'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as ViewTokenRouteImport } from './routes/view/$token'
 import { Route as DashboardLayoutSettingsRouteImport } from './routes/_dashboardLayout/settings'
 import { Route as DashboardLayoutDashboardRouteImport } from './routes/_dashboardLayout/dashboard'
 import { Route as AuthLayoutSignupRouteImport } from './routes/_authLayout/signup'
@@ -48,6 +49,11 @@ const AuthLayoutRouteRoute = AuthLayoutRouteRouteImport.update({
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ViewTokenRoute = ViewTokenRouteImport.update({
+  id: '/view/$token',
+  path: '/view/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardLayoutSettingsRoute = DashboardLayoutSettingsRouteImport.update({
@@ -164,6 +170,7 @@ export interface FileRoutesByFullPath {
   '/signup': typeof AuthLayoutSignupRoute
   '/dashboard': typeof DashboardLayoutDashboardRoute
   '/settings': typeof DashboardLayoutSettingsRoute
+  '/view/$token': typeof ViewTokenRoute
   '/check-email/$emailType': typeof AuthLayoutCheckEmailEmailTypeRoute
   '/accountscards/new': typeof DashboardLayoutAccountscardsNewRoute
   '/expenses/new': typeof DashboardLayoutExpensesNewRoute
@@ -186,6 +193,7 @@ export interface FileRoutesByTo {
   '/signup': typeof AuthLayoutSignupRoute
   '/dashboard': typeof DashboardLayoutDashboardRoute
   '/settings': typeof DashboardLayoutSettingsRoute
+  '/view/$token': typeof ViewTokenRoute
   '/check-email/$emailType': typeof AuthLayoutCheckEmailEmailTypeRoute
   '/accountscards/new': typeof DashboardLayoutAccountscardsNewRoute
   '/expenses/new': typeof DashboardLayoutExpensesNewRoute
@@ -211,6 +219,7 @@ export interface FileRoutesById {
   '/_authLayout/signup': typeof AuthLayoutSignupRoute
   '/_dashboardLayout/dashboard': typeof DashboardLayoutDashboardRoute
   '/_dashboardLayout/settings': typeof DashboardLayoutSettingsRoute
+  '/view/$token': typeof ViewTokenRoute
   '/_authLayout/check-email/$emailType': typeof AuthLayoutCheckEmailEmailTypeRoute
   '/_dashboardLayout/accountscards/new': typeof DashboardLayoutAccountscardsNewRoute
   '/_dashboardLayout/expenses/new': typeof DashboardLayoutExpensesNewRoute
@@ -235,6 +244,7 @@ export interface FileRouteTypes {
     | '/signup'
     | '/dashboard'
     | '/settings'
+    | '/view/$token'
     | '/check-email/$emailType'
     | '/accountscards/new'
     | '/expenses/new'
@@ -257,6 +267,7 @@ export interface FileRouteTypes {
     | '/signup'
     | '/dashboard'
     | '/settings'
+    | '/view/$token'
     | '/check-email/$emailType'
     | '/accountscards/new'
     | '/expenses/new'
@@ -281,6 +292,7 @@ export interface FileRouteTypes {
     | '/_authLayout/signup'
     | '/_dashboardLayout/dashboard'
     | '/_dashboardLayout/settings'
+    | '/view/$token'
     | '/_authLayout/check-email/$emailType'
     | '/_dashboardLayout/accountscards/new'
     | '/_dashboardLayout/expenses/new'
@@ -300,6 +312,7 @@ export interface RootRouteChildren {
   AuthLayoutRouteRoute: typeof AuthLayoutRouteRouteWithChildren
   DashboardLayoutRouteRoute: typeof DashboardLayoutRouteRouteWithChildren
   UnverifRoute: typeof UnverifRoute
+  ViewTokenRoute: typeof ViewTokenRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -330,6 +343,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/view/$token': {
+      id: '/view/$token'
+      path: '/view/$token'
+      fullPath: '/view/$token'
+      preLoaderRoute: typeof ViewTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_dashboardLayout/settings': {
@@ -524,6 +544,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuthLayoutRouteRoute: AuthLayoutRouteRouteWithChildren,
   DashboardLayoutRouteRoute: DashboardLayoutRouteRouteWithChildren,
   UnverifRoute: UnverifRoute,
+  ViewTokenRoute: ViewTokenRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
