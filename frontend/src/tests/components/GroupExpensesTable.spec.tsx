@@ -1,7 +1,17 @@
 import { render, screen } from '@testing-library/react'
+import type { ReactNode } from 'react'
 
 import { GroupExpensesTable } from '@/components/groups/expenses-table'
 import { type GroupExpense, type GroupMember } from '@/services/groups'
+
+// the table renders router links for the member actions; tests run
+// outside a router, so render links as plain anchors
+vi.mock('@tanstack/react-router', () => ({
+  Link: (props: { children?: ReactNode } & Record<string, unknown>) => {
+    const { children, ...rest } = props
+    return <a {...rest}>{children}</a>
+  },
+}))
 
 const mockCategories = [
   { name: 'Food', hue: 120 },
@@ -95,5 +105,28 @@ describe('GroupExpensesTable', () => {
     const expenses = [makeExpense({}), makeExpense({ id: 2, description: 'Taxi' })]
     render(<GroupExpensesTable expenses={expenses} members={members} viewerMemberId={1} />)
     expect(screen.getByText('2')).toBeInTheDocument()
+  })
+
+  it('shows the add-expense link and per-row edit links only when editable', () => {
+    const expenses = [makeExpense({}), makeExpense({ id: 2, description: 'Taxi' })]
+    render(
+      <GroupExpensesTable
+        expenses={expenses}
+        members={members}
+        viewerMemberId={1}
+        editable
+        groupId={7}
+      />,
+    )
+    expect(screen.getByText('+ Add expense')).toBeInTheDocument()
+    expect(screen.getByLabelText('Edit Villa deposit')).toBeInTheDocument()
+    expect(screen.getByLabelText('Edit Taxi')).toBeInTheDocument()
+  })
+
+  it('stays read-only without the editable flag (ghost view)', () => {
+    const expenses = [makeExpense({})]
+    render(<GroupExpensesTable expenses={expenses} members={members} viewerMemberId={1} />)
+    expect(screen.queryByText('+ Add expense')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Edit Villa deposit')).not.toBeInTheDocument()
   })
 })

@@ -23,7 +23,7 @@ import {
   getSettleUp,
 } from '@/services/groups';
 
-export const Route = createFileRoute('/_dashboardLayout/groups/$groupId')({
+export const Route = createFileRoute('/_dashboardLayout/groups/$groupId/')({
   component: GroupDetail,
 });
 
@@ -157,6 +157,8 @@ function GroupDetail() {
             expenses={expenses}
             members={group.members}
             viewerMemberId={viewerMemberId}
+            editable
+            groupId={group.id}
           />
         </div>
 
