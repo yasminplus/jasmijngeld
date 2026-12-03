@@ -54,6 +54,10 @@ export interface GroupExpense {
   split_mode: SplitMode;
   items: GroupExpenseItem[];
   shares: GroupExpenseShare[];
+  // itemized receipt breakdown: part of amount, not on top of it; "0.00"
+  // on other modes. Stored so the edit form can resend them
+  tax: string;
+  service: string;
   logged_by: number;
   created_at: string;
   updated_at: string;
@@ -62,11 +66,16 @@ export interface GroupExpense {
 // the write-only split payload of a group expense:
 // - EQUAL: split among the participants by the backend
 // - EXACT: the shares must sum to the amount to the cent
-// - ITEMIZED: items (plus optional tax/service) must sum to the amount
+// - ITEMIZED: items + tax + service must sum to the amount; tax and
+//   service are required (send "0.00" when the receipt shows none)
 export type SplitPayload =
   | { mode: 'EQUAL'; participants: number[] }
   | { mode: 'EXACT'; shares: { member: number; amount: string }[] }
-  | { mode: 'ITEMIZED'; items: { name: string; amount: string; participants: { member: number; weight?: number }[] }[]; tax?: string; service?: string };
+  | { mode: 'ITEMIZED'; 
+      items: { 
+        name: string; amount: string; participants: { 
+          member: number; weight?: number }[] }[]; 
+        tax: string; service: string };
 
 export interface GroupExpenseWrite {
   amount: string;

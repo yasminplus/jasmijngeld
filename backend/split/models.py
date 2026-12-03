@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
@@ -84,6 +85,12 @@ class GroupExpense(models.Model):
     # (an amount-only PATCH re-splits equally, but must 400 on an exact split)
     split_mode = models.CharField(max_length=10, choices=SplitMode.choices,
                                   default=SplitMode.EQUAL)
+    # itemized receipt breakdown; part of amount, not on top of it. Stored so
+    # reads can show the receipt and edits can resend it; 0 on other modes
+    tax = models.DecimalField(max_digits=14, decimal_places=2,
+                              default=Decimal('0.00'))
+    service = models.DecimalField(max_digits=14, decimal_places=2,
+                                  default=Decimal('0.00'))
     # one receipt image per expense (jpg/jpeg/png/webp, 8 MB cap, enforced
     # by the upload serializer); kept on soft delete and on mode switches
     receipt = models.FileField(null=True, blank=True, upload_to=receipt_upload_path)

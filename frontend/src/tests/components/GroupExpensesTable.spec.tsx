@@ -41,6 +41,8 @@ function makeExpense(overrides: Partial<GroupExpense>): GroupExpense {
     split_mode: 'EQUAL',
     items: [],
     shares: [],
+    tax: '0.00',
+    service: '0.00',
     logged_by: 11,
     created_at: '',
     updated_at: '',

@@ -9,6 +9,10 @@ from .models import ExpenseGroup, GroupExpense, GroupInvite, GroupMember, Settle
 from .services import itemized_shares, split_equal
 
 
+# the receipt breakdown is 0 on every split mode other than itemized
+ZERO = Decimal('0.00')
+
+
 def member_display_name(member) -> str:
     """a GroupMember's display name: ghost display_name, else the user's
     full name, else their email -- the one name rule, shared by
@@ -95,8 +99,8 @@ class SplitSerializer(serializers.Serializer):
                 "participants": [{"member": 7, "weight": 2}] }, ...], 
             "tax": "3.75", "service": "1.50"}
 
-    tax and service are itemized-only and optional (default 0); each
-    mode rejects the other modes' fields.
+    tax and service are itemized-only and required there (send "0.00" when
+    the receipt has none); each mode rejects the other modes' fields.
     """
     mode = serializers.ChoiceField(choices=GroupExpense.SplitMode.choices)
     participants = GroupMemberField(many=True, allow_empty=False, required=False)
@@ -136,6 +140,9 @@ class SplitSerializer(serializers.Serializer):
                 raise serializers.ValidationError("itemized mode rejects participants")
             if 'items' not in attrs:
                 raise serializers.ValidationError("itemized mode requires items")
+            if 'tax' not in attrs or 'service' not in attrs:
+                raise serializers.ValidationError(
+                    "itemized mode requires tax and service")
         
         return attrs
 
@@ -170,10 +177,13 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
         model = GroupExpense
         fields = ['id', 'group', 'amount', 'currency', 'date', 'description',
                   'category', 'payer', 'split_mode', 'split', 'items', 'shares',
+                  'tax', 'service',
                   'logged_by', 'created_at', 'updated_at']
         # split_mode is read-only: the view writes it from split's mode,
-        # it's never accepted as a bare field
-        read_only_fields = ['group', 'split_mode', 'logged_by', 'created_at', 'updated_at']
+        # it's never accepted as a bare field. tax/service are set by
+        # validate(), so they stay read-only here too
+        read_only_fields = ['group', 'split_mode', 'tax', 'service',
+                            'logged_by', 'created_at', 'updated_at']
         extra_kwargs = {
             # optional: GroupExpense.save() falls back to the group's currency
             'currency': {'required': False},
@@ -195,7 +205,9 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
           to still sum
         - last, normalize: attrs['split'] is replaced by
               {'mode': ..., 'pairs': [(member, amount), ...]}
-          resolved so the view never branches on mode:
+          and attrs['tax']/attrs['service'] carry the receipt breakdown:
+          0 for equal/exact, the submitted values for itemized. The view
+          never branches on mode:
             equal -> members sorted by id, shares from split_equal
             exact -> the given shares, as-is
             itemized -> itemized_shares over the items; the validated
@@ -228,6 +240,7 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
                 "amount can only change together with its split on an "
                 "exact or itemized expense")
 
+        breakdown = (ZERO, ZERO)
         if 'split' in attrs:
             split = attrs.pop('split')
             mode = split['mode']
@@ -252,8 +265,8 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
                     [(item['amount'],
                       [(p['member'].id, p.get('weight', Decimal(1))) for p in item['participants']])
                      for item in split['items']],
-                    split.get('tax', Decimal('0')),
-                    split.get('service', Decimal('0')))
+                    split['tax'],
+                    split['service'])
                 total = sum(shares.values())
                 if total != amount:
                     raise serializers.ValidationError(
@@ -262,6 +275,7 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
                                   'pairs': [(members_by_id[member_id], share)
                                             for member_id, share in shares.items()],
                                   'items': split['items']}
+                breakdown = (split['tax'], split['service'])
             
         elif 'amount' in attrs and self.instance and attrs['amount'] != self.instance.amount \
             and self.instance.split_mode == GroupExpense.SplitMode.EQUAL:
@@ -274,7 +288,11 @@ class GroupExpenseSerializer(serializers.ModelSerializer):
             attrs['split'] = {
                 'mode': GroupExpense.SplitMode.EQUAL, 
                 'pairs': list(zip(members, shares))}
-            
+
+        # set once, so every mode (and the amount-only re-split) carries the
+        # breakdown and the view never has to guess
+        if 'split' in attrs:
+            attrs['tax'], attrs['service'] = breakdown
 
         return attrs
 

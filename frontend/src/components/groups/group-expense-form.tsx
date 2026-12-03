@@ -43,6 +43,20 @@ function initialsOf(name: string): string {
     .toUpperCase();
 }
 
+// stored "0.00" starts as an empty field: the input already shows 0.00 as
+// its placeholder, and the API cannot tell "no line" from a zero line
+function initialAmount(value: string): string {
+  return value === '0.00' ? '' : value;
+}
+
+function initialBreakdown(expense?: GroupExpense): { tax: string; service: string } {
+  if (expense?.split_mode !== 'ITEMIZED') return { tax: '', service: '' };
+  return {
+    tax: initialAmount(expense.tax),
+    service: initialAmount(expense.service),
+  };
+}
+
 // one line item as the form holds it: the read shape with the
 // participant ids as an editable list
 interface ItemDraft {
@@ -192,8 +206,8 @@ export function GroupExpenseForm({ group, expense }: GroupExpenseFormProps) {
       }))
       : [],
   );
-  const [tax, setTax] = useState('');
-  const [service, setService] = useState('');
+  const [tax, setTax] = useState(() => initialBreakdown(expense).tax);
+  const [service, setService] = useState(() => initialBreakdown(expense).service);
 
   // receipt state: scanned totals for the match indicator, a picked
   // file waiting for the create save, and whether a receipt is stored
@@ -486,7 +500,7 @@ export function GroupExpenseForm({ group, expense }: GroupExpenseFormProps) {
         })),
       };
     }
-    const split: SplitPayload = {
+    return {
       mode: 'ITEMIZED',
       items: items.map(item => ({
         name: item.name.trim(),
@@ -494,10 +508,11 @@ export function GroupExpenseForm({ group, expense }: GroupExpenseFormProps) {
         participants: [...item.participants].sort((a, b) => a - b)
           .map(member => ({ member })),
       })),
+      // required by the backend even when the receipt has no such line;
+      // taxCents/serviceCents are `toCents(...) ?? 0`, so always finite
+      tax: centsToDecimal(taxCents),
+      service: centsToDecimal(serviceCents),
     };
-    if (taxCents > 0) split.tax = centsToDecimal(taxCents);
-    if (serviceCents > 0) split.service = centsToDecimal(serviceCents);
-    return split;
   }
 
   const onSave = (event: FormEvent) => {

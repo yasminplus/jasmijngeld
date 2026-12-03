@@ -34,6 +34,8 @@ const snapshot: GhostSnapshot = {
         { member: 1, share: '45.00' },
         { member: 3, share: '45.00' },
       ],
+      tax: '0.00',
+      service: '0.00',
       logged_by: 11,
       created_at: '',
       updated_at: '',

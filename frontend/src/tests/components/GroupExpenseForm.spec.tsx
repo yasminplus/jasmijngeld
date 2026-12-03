@@ -72,6 +72,8 @@ function makeExpense(overrides: Partial<GroupExpense> = {}): GroupExpense {
     split_mode: 'EQUAL',
     items: [],
     shares: [],
+    tax: '0.00',
+    service: '0.00',
     logged_by: 11,
     created_at: '',
     updated_at: '',
@@ -237,7 +239,7 @@ describe('GroupExpenseForm — itemized', () => {
     expect(screen.getByText(/auto — sum of items/i)).toBeInTheDocument()
   })
 
-  it('sends items with per-item participants and optional tax and service', async () => {
+  it('sends items with per-item participants and the required tax and service', async () => {
     const user = userEvent.setup()
     renderForm()
     await fillRequiredFields(user, 'ignored')
@@ -265,6 +267,58 @@ describe('GroupExpenseForm — itemized', () => {
       tax: '3.75',
       service: '1.50',
     })
+  })
+
+  it('sends 0.00 when tax and service are left empty', async () => {
+    const user = userEvent.setup()
+    renderForm()
+    await fillRequiredFields(user, 'ignored')
+    await switchToItemized(user)
+    await user.type(screen.getByLabelText('Item 1 name'), 'Room deposit')
+    await user.type(screen.getByLabelText('Item 1 amount'), '180,00')
+    await user.click(screen.getByRole('button', { name: /save expense/i }))
+    await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1))
+    const split = mockCreate.mock.calls[0][1].split
+    expect(split).toMatchObject({ tax: '0.00', service: '0.00' })
+  })
+
+  it('seeds tax and service from the stored expense on edit', async () => {
+    const user = userEvent.setup()
+    const expense = makeExpense({
+      amount: '185.25',
+      split_mode: 'ITEMIZED',
+      tax: '3.75',
+      service: '1.50',
+      items: [{
+        name: 'Room deposit',
+        amount: '180.00',
+        participants: [1, 2, 3, 4],
+      }],
+    })
+    renderForm({ expense })
+    expect(screen.getByLabelText('Tax')).toHaveValue('3.75')
+    expect(screen.getByLabelText('Service')).toHaveValue('1.50')
+    await user.click(screen.getByRole('button', { name: /save expense/i }))
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalledTimes(1))
+    const split = mockUpdate.mock.calls[0][2].split
+    expect(split).toMatchObject({ tax: '3.75', service: '1.50' })
+  })
+
+  it('shows stored 0.00 tax and service as empty fields', () => {
+    const expense = makeExpense({
+      amount: '180.00',
+      split_mode: 'ITEMIZED',
+      tax: '0.00',
+      service: '0.00',
+      items: [{
+        name: 'Room deposit',
+        amount: '180.00',
+        participants: [1, 2, 3, 4],
+      }],
+    })
+    renderForm({ expense })
+    expect(screen.getByLabelText('Tax')).toHaveValue('')
+    expect(screen.getByLabelText('Service')).toHaveValue('')
   })
 
   it('blocks the save when an item misses name, amount or participants', async () => {
