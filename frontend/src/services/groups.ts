@@ -29,6 +29,13 @@ export interface ExpenseGroup {
 
 export type SplitMode = 'EQUAL' | 'EXACT' | 'ITEMIZED';
 
+// the user-facing name of each split mode, in display order
+export const MODES: { value: SplitMode; label: string }[] = [
+  { value: 'EQUAL', label: 'Equally' },
+  { value: 'EXACT', label: 'By shares' },
+  { value: 'ITEMIZED', label: 'Itemized' },
+];
+
 export interface GroupExpenseItem {
   name: string;
   amount: string;

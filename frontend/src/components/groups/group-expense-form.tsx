@@ -21,6 +21,7 @@ import { cn } from '@/lib/utils';
 import {
   type ExpenseGroup, type GroupExpense, type GroupExpenseWrite, type SplitMode,
   type SplitPayload,
+  MODES,
   createGroupExpense, deleteReceipt, getReceiptUrl, normalizeDecimal, readReceipt,
   updateGroupExpense, uploadReceipt,
 } from '@/services/groups';
@@ -66,12 +67,6 @@ interface ItemDraft {
 }
 
 type ShareUnit = 'percent' | 'weights';
-
-const MODES: { value: SplitMode; label: string }[] = [
-  { value: 'EQUAL', label: 'Equally' },
-  { value: 'EXACT', label: 'By shares' },
-  { value: 'ITEMIZED', label: 'Itemized' },
-];
 
 function FieldLabel({ htmlFor, children }: { htmlFor?: string; children: React.ReactNode }) {
   return (

@@ -33,6 +33,7 @@ import { Route as DashboardLayoutAccountscardsSourceIdEditRouteImport } from './
 import { Route as AuthLayoutVerifyUidb64TokenRouteImport } from './routes/_authLayout/verify.$uidb64.$token'
 import { Route as AuthLayoutResetPasswordUidb64TokenRouteImport } from './routes/_authLayout/reset-password.$uidb64.$token'
 import { Route as DashboardLayoutGroupsGroupIdExpensesNewRouteImport } from './routes/_dashboardLayout/groups/$groupId/expenses/new'
+import { Route as DashboardLayoutGroupsGroupIdExpensesExpIdIndexRouteImport } from './routes/_dashboardLayout/groups/$groupId/expenses/$expId.index'
 import { Route as DashboardLayoutGroupsGroupIdExpensesExpIdEditRouteImport } from './routes/_dashboardLayout/groups/$groupId/expenses/$expId.edit'
 
 const UnverifRoute = UnverifRouteImport.update({
@@ -168,6 +169,12 @@ const DashboardLayoutGroupsGroupIdExpensesNewRoute =
     path: '/groups/$groupId/expenses/new',
     getParentRoute: () => DashboardLayoutRouteRoute,
   } as any)
+const DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute =
+  DashboardLayoutGroupsGroupIdExpensesExpIdIndexRouteImport.update({
+    id: '/groups/$groupId/expenses/$expId/',
+    path: '/groups/$groupId/expenses/$expId/',
+    getParentRoute: () => DashboardLayoutRouteRoute,
+  } as any)
 const DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute =
   DashboardLayoutGroupsGroupIdExpensesExpIdEditRouteImport.update({
     id: '/groups/$groupId/expenses/$expId/edit',
@@ -199,6 +206,7 @@ export interface FileRoutesByFullPath {
   '/groups/$groupId': typeof DashboardLayoutGroupsGroupIdIndexRoute
   '/groups/$groupId/expenses/new': typeof DashboardLayoutGroupsGroupIdExpensesNewRoute
   '/groups/$groupId/expenses/$expId/edit': typeof DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute
+  '/groups/$groupId/expenses/$expId': typeof DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -224,6 +232,7 @@ export interface FileRoutesByTo {
   '/groups/$groupId': typeof DashboardLayoutGroupsGroupIdIndexRoute
   '/groups/$groupId/expenses/new': typeof DashboardLayoutGroupsGroupIdExpensesNewRoute
   '/groups/$groupId/expenses/$expId/edit': typeof DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute
+  '/groups/$groupId/expenses/$expId': typeof DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -252,6 +261,7 @@ export interface FileRoutesById {
   '/_dashboardLayout/groups/$groupId/': typeof DashboardLayoutGroupsGroupIdIndexRoute
   '/_dashboardLayout/groups/$groupId/expenses/new': typeof DashboardLayoutGroupsGroupIdExpensesNewRoute
   '/_dashboardLayout/groups/$groupId/expenses/$expId/edit': typeof DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute
+  '/_dashboardLayout/groups/$groupId/expenses/$expId/': typeof DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -279,6 +289,7 @@ export interface FileRouteTypes {
     | '/groups/$groupId'
     | '/groups/$groupId/expenses/new'
     | '/groups/$groupId/expenses/$expId/edit'
+    | '/groups/$groupId/expenses/$expId'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -304,6 +315,7 @@ export interface FileRouteTypes {
     | '/groups/$groupId'
     | '/groups/$groupId/expenses/new'
     | '/groups/$groupId/expenses/$expId/edit'
+    | '/groups/$groupId/expenses/$expId'
   id:
     | '__root__'
     | '/'
@@ -331,6 +343,7 @@ export interface FileRouteTypes {
     | '/_dashboardLayout/groups/$groupId/'
     | '/_dashboardLayout/groups/$groupId/expenses/new'
     | '/_dashboardLayout/groups/$groupId/expenses/$expId/edit'
+    | '/_dashboardLayout/groups/$groupId/expenses/$expId/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -511,6 +524,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardLayoutGroupsGroupIdExpensesNewRouteImport
       parentRoute: typeof DashboardLayoutRouteRoute
     }
+    '/_dashboardLayout/groups/$groupId/expenses/$expId/': {
+      id: '/_dashboardLayout/groups/$groupId/expenses/$expId/'
+      path: '/groups/$groupId/expenses/$expId'
+      fullPath: '/groups/$groupId/expenses/$expId'
+      preLoaderRoute: typeof DashboardLayoutGroupsGroupIdExpensesExpIdIndexRouteImport
+      parentRoute: typeof DashboardLayoutRouteRoute
+    }
     '/_dashboardLayout/groups/$groupId/expenses/$expId/edit': {
       id: '/_dashboardLayout/groups/$groupId/expenses/$expId/edit'
       path: '/groups/$groupId/expenses/$expId/edit'
@@ -560,6 +580,7 @@ interface DashboardLayoutRouteRouteChildren {
   DashboardLayoutGroupsGroupIdIndexRoute: typeof DashboardLayoutGroupsGroupIdIndexRoute
   DashboardLayoutGroupsGroupIdExpensesNewRoute: typeof DashboardLayoutGroupsGroupIdExpensesNewRoute
   DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute: typeof DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute
+  DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute: typeof DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute
 }
 
 const DashboardLayoutRouteRouteChildren: DashboardLayoutRouteRouteChildren = {
@@ -581,6 +602,8 @@ const DashboardLayoutRouteRouteChildren: DashboardLayoutRouteRouteChildren = {
     DashboardLayoutGroupsGroupIdExpensesNewRoute,
   DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute:
     DashboardLayoutGroupsGroupIdExpensesExpIdEditRoute,
+  DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute:
+    DashboardLayoutGroupsGroupIdExpensesExpIdIndexRoute,
 }
 
 const DashboardLayoutRouteRouteWithChildren =
