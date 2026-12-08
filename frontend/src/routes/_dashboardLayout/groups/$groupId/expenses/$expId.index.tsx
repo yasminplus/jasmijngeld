@@ -1,4 +1,5 @@
 import { ExpenseDetailsCard } from '@/components/groups/expense-details-card'
+import { ExpenseSharesCard } from '@/components/groups/expense-shares';
 import { getGroup, getGroupExpense, type ExpenseGroup, type GroupExpense } from '@/services/groups'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { AxiosError } from 'axios';
@@ -52,8 +53,15 @@ function ViewGroupExpense() {
   const { group, expense } = loaderData;
 
   return (
-    <div className='flex gap-5'>
-      <ExpenseDetailsCard group={group} expense={expense} />
+    <div className='grid grid-cols-[1fr_300px] items-start gap-5'>
+      {/* left column: line items (later), then who owes what */}
+      <div className='flex flex-col gap-5'>
+        <ExpenseSharesCard group={group} expense={expense} />
+      </div>
+      {/* right column (300px): receipt (later), then details */}
+      <div className='flex flex-col gap-5'>
+        <ExpenseDetailsCard group={group} expense={expense} />
+      </div>
     </div>
   )
 }
