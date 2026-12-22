@@ -1,5 +1,6 @@
 import { MemberAvatar } from '@/components/groups/avatar';
 import { formatMoney } from '@/lib/money';
+import { centsToDecimal, toCents } from '@/lib/split';
 import { cn } from '@/lib/utils';
 import type { ExpenseGroup, GroupExpense, GroupMember } from '@/services/groups';
 
@@ -22,10 +23,10 @@ interface ItemRowProps {
 // expense (gold border = this member shares the item)
 function ItemRow({ name, amount, chipMembers, itemParticipantIds }: ItemRowProps) {
   return (
-    <div className="flex items-center gap-2.5 border-b border-border px-[18px] py-[11px] text-[13px] last:border-b-0">
+    <div className="items-center grid grid-cols-[1fr_130px_108px] gap-2 border-b border-border px-[18px] py-[11px] text-[13px] last:border-b-0 ">
       <span className="min-w-0 truncate">{name}</span>
-      <span className="ml-auto font-mono text-[13px]">{amount}</span>
-      <span className="flex gap-1">
+      <span className="text-right font-mono text-[13px]">{amount}</span>
+      <span className="flex flex-wrap justify-end gap-1">
         {chipMembers.map(member => {
           const isOn = itemParticipantIds.includes(member.id);
           return (
@@ -39,7 +40,8 @@ function ItemRow({ name, amount, chipMembers, itemParticipantIds }: ItemRowProps
                   // a ghost keeps its dashed border, the others get an
                   // invisible one, so on and off chips have the same size
                   !member.is_ghost && 'border-transparent',
-                  isOn && 'border-gold text-text',
+                  // off chips only fade: a dashed border means "ghost"
+                  isOn ? 'border-gold text-text' : 'opacity-50',
                 )}
               />
             </span>
@@ -50,26 +52,34 @@ function ItemRow({ name, amount, chipMembers, itemParticipantIds }: ItemRowProps
   );
 }
 
-// a row under the items without chips: tax, service or the total.
-// the row before it already has a bottom border, the total is the last row
-function SummaryRow({ label, amount, isTotal = false }: {
+// a row under the items without chips: tax or service
+function SummaryRow({ label, amount}: {
   label: string;
   amount: string;
-  isTotal?: boolean;
 }) {
   return (
     <div
-      className={cn(
-        'flex justify-between gap-3 px-[18px] text-[12.5px] text-dim',
-        isTotal ? 'py-3' : 'border-b border-border py-[9px]',
-      )}
+      className=
+        "px-[18px] text-[12.5px] text-dim grid grid-cols-[1fr_130px_108px] items-center gap-2 border-b border-border py-[9px]"
     >
       <span>{label}</span>
-      <span className={cn('font-mono text-[12px]', isTotal && 'font-medium text-text')}>
+      <span className="text-right font-mono text-[12px]">
         {amount}
       </span>
+      <span className="text-[11.5px] text-faint text-right">by item share</span>
     </div>
   );
+}
+
+// its top border sits against the bottom border of the row above, so the
+// line before the total is twice as thick as the others
+function TotalRow({ total, breakdown }: {total: string; breakdown: string}) {
+  return (
+    <div className="flex justify-between border-t border-border py-3 px-[18px] text-[12.5px] text-dim">
+      <span>Total <b className="font-mono font-medium text-text">{total}</b> </span>
+      <span>{breakdown}</span>
+    </div>
+  )
 }
 
 // "Line items" of an itemized expense: one row per receipt line
@@ -80,6 +90,14 @@ export function ExpenseLineItems({ group, expense }: ExpenseLineItemsCardProps) 
   const chipMembers = group.members
     .filter(member => participantIds.has(member.id))
     .sort((a, b) => a.id - b.id);
+  const itemCents = expense.items.reduce(
+    (sum, item) => sum + (toCents(item.amount) ?? 0), 0);
+  const subtotal = centsToDecimal(itemCents);
+  const breakdown = [
+    `Items ${formatMoney(subtotal, expense.currency)}`,
+    Number(expense.service) !== 0 && 'service',
+    Number(expense.tax) !== 0 && 'tax'
+  ].filter(Boolean).join(' + ');
 
   return (
     <section className="overflow-hidden rounded-lg border border-border bg-card">
@@ -101,13 +119,13 @@ export function ExpenseLineItems({ group, expense }: ExpenseLineItemsCardProps) 
       ))}
       {/* tax and service are part of the total, not on top of it; they
           arrive as strings ("0.00" when the receipt has none) */}
-      {Number(expense.tax) !== 0 && (
-        <SummaryRow label="Tax" amount={formatMoney(expense.tax, expense.currency)} />
-      )}
       {Number(expense.service) !== 0 && (
         <SummaryRow label="Service" amount={formatMoney(expense.service, expense.currency)} />
       )}
-      <SummaryRow label="Total" amount={formatMoney(expense.amount, expense.currency)} isTotal />
+      {Number(expense.tax) !== 0 && (
+        <SummaryRow label="Tax" amount={formatMoney(expense.tax, expense.currency)} />
+      )}
+      <TotalRow total={formatMoney(expense.amount, expense.currency)} breakdown={breakdown} />
     </section>
   );
 }
