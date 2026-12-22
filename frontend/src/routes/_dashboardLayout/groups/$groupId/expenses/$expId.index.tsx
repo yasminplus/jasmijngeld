@@ -1,4 +1,5 @@
 import { ExpenseDetailsCard } from '@/components/groups/expense-details-card'
+import { ExpenseLineItems } from '@/components/groups/expense-line-items';
 import { ExpenseSharesCard } from '@/components/groups/expense-shares';
 import { getGroup, getGroupExpense, type ExpenseGroup, type GroupExpense } from '@/services/groups'
 import { createFileRoute, Link } from '@tanstack/react-router'
@@ -54,8 +55,10 @@ function ViewGroupExpense() {
 
   return (
     <div className='grid grid-cols-[1fr_300px] items-start gap-5'>
-      {/* left column: line items (later), then who owes what */}
+      {/* left column: line items (itemized only), then who owes what */}
       <div className='flex flex-col gap-5'>
+        {expense.split_mode === 'ITEMIZED' 
+          && <ExpenseLineItems group={group} expense={expense} />}
         <ExpenseSharesCard group={group} expense={expense} />
       </div>
       {/* right column (300px): receipt (later), then details */}
